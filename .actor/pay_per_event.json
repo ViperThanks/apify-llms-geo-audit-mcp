@@ -1,0 +1,21 @@
+{
+  "pricingModel": "payPerEvent",
+  "pricingInfos": [
+    {
+      "eventName": "tool-call-geo-audit",
+      "eventPriceUsd": 0.02,
+      "eventDescription": "One audit_geo_ai_readiness tool call: robots.txt AI-crawler matrix for 12 crawlers, llms.txt spec compliance (llmstxt.org), structured data and extractability, GEO score + prioritised findings with fix snippets"
+    },
+    {
+      "eventName": "tool-call-wcag-quickcheck",
+      "eventPriceUsd": 0.02,
+      "eventDescription": "One quickcheck_wcag22_html tool call: 15 deterministic WCAG 2.2 AA static HTML rules mapped to exact success criteria, with selectors, line numbers and copy-paste HTML patches"
+    },
+    {
+      "eventName": "tool-call-llmsteaser-generate",
+      "eventPriceUsd": 0.03,
+      "eventDescription": "One generate_llms_txt_and_teaser tool call: ready-to-deploy /llms.txt draft generated from the page navigation plus a one-page B2B teaser audit card with the top 3 GEO + WCAG red flags (runs both analyzers internally)"
+    }
+  ],
+  "maxChargeEventCountUsd": 5
+}

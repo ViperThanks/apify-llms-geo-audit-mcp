@@ -1,0 +1,42 @@
+{
+  "name": "apify-llms-geo-audit-mcp",
+  "version": "0.1.0",
+  "description": "MCP server (Apify Standby + local stdio) that audits GEO / AI search readiness (llms.txt, robots.txt AI-crawler matrix, structured data) and runs a 15-rule WCAG 2.2 AA static HTML quick-check, then drafts an llms.txt and a B2B teaser audit card.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "bin": {
+    "apify-llms-geo-audit-mcp": "dist/stdio.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "rm -rf dist",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/http-standby.js",
+    "start:stdio": "node dist/stdio.js",
+    "dev:stdio": "tsx src/stdio.ts",
+    "test": "npm run build && node --import tsx --test test/*.test.ts",
+    "test:unit": "npm run build && node --import tsx --test test/ssrf.test.ts test/robots.test.ts test/llmstxt.test.ts test/wcag.test.ts test/geo-audit.test.ts test/generator.test.ts test/ppe.test.ts test/privacy.test.ts",
+    "test:docker": "docker build -t apify-llms-geo-audit-mcp:smoke . && node --import tsx --test test/docker.test.ts",
+    "privacy-audit": "node scripts/privacy-audit.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "apify": "^4.0.0",
+    "cheerio": "^1.0.0",
+    "domhandler": "^5.0.3",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.0"
+  }
+}

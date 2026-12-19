@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+    <title></title>
+</head>
+<body>
+    <header>
+        <nav>
+            <a href="/docs">Docs</a>
+            <a href="/pricing">Pricing</a>
+            <a href="/features">Features</a>
+            <a href="/blog">Blog</a>
+            <a href="/privacy">Privacy</a>
+        </nav>
+    </header>
+    <div id="content">
+        <img src="/img/IMG_1234.jpg">
+        <img src="/assets/hero-banner.png" alt="hero-banner.png">
+        <img src="/icons/x.svg" alt="">
+        <form action="/signup" method="post">
+            <input type="email" name="email" placeholder="Email">
+            <input id="pw" type="password" name="password">
+            <select name="plan"><option>Pro</option></select>
+            <textarea name="bio"></textarea>
+            <input type="hidden" name="csrf" value="abc">
+            <input type="submit" value="Sign up">
+            <label for="missing-id">Orphan label</label>
+        </form>
+        <a href="/go"></a>
+        <a href="/home" tabindex="5">Home</a>
+        <span onclick="menu.open()">Menu</span>
+        <a onclick="track('x')">Analytics</a>
+        <div role="button" onclick="open()">Open</div>
+        <h4>Jumped straight to h4</h4>
+        <p>Read <a href="/guide">click here</a> for more, or <a href="/blog/2">read more</a>.</p>
+        <iframe src="https://embed.example/form"></iframe>
+        <div id="dup"></div>
+        <p id="dup">Duplicate id</p>
+        <table>
+            <tr><td>Starter</td><td>Growth</td></tr>
+            <tr><td>€0</td><td>€99</td></tr>
+        </table>
+        <video autoplay src="/media/ad.mp4"></video>
+        <audio autoplay src="/media/jingle.mp3"></audio>
+    </div>
+</body>
+</html>

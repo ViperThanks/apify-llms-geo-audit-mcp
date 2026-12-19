@@ -1,0 +1,15 @@
+{
+  "$schema": "https://apify.com/json/schema.json",
+  "title": "GEO + WCAG Audit MCP Server — Actor input",
+  "description": "The Actor runs as a Standby-mode MCP server; tools receive their arguments through MCP, not through this input. These options only set server defaults.",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "mcpJsonResponse": {
+      "type": "boolean",
+      "title": "Respond to POST /mcp with application/json",
+      "description": "true: each MCP request returns a JSON body (most compatible with proxies and Apify's MCP gateway). false: Streamable HTTP SSE responses.",
+      "default": true
+    }
+  }
+}

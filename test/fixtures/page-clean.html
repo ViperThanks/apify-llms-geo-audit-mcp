@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Northwind Analytics — Real-time product analytics for SaaS teams</title>
+    <meta name="description" content="Northwind Analytics gives product teams real-time funnels, retention curves and session replay without shipping data to third parties.">
+    <link rel="canonical" href="https://northwind.example/">
+    <meta property="og:title" content="Northwind Analytics — Real-time product analytics">
+    <meta property="og:description" content="Funnels, retention and session replay for product teams.">
+    <meta property="og:image" content="https://northwind.example/og.png">
+    <meta property="og:url" content="https://northwind.example/">
+    <meta property="og:site_name" content="Northwind Analytics">
+    <meta property="og:type" content="website">
+    <script type="application/ld+json">
+        {"@context":"https://schema.org","@graph":[{"@type":"Organization","name":"Northwind Analytics","url":"https://northwind.example/"},{"@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Is Northwind GDPR compliant?","acceptedAnswer":{"@type":"Answer","text":"Yes. Data stays in the EU region you choose."}}]}]}
+    </script>
+</head>
+<body>
+    <a href="#main" class="skip-link">Skip to main content</a>
+    <header>
+        <nav aria-label="Primary">
+            <a href="/docs/getting-started">Getting started</a>
+            <a href="/api/reference">API reference</a>
+            <a href="/pricing">Pricing plans</a>
+            <a href="/features/funnels">Funnels</a>
+            <a href="/blog">Blog</a>
+            <a href="/about">About Northwind</a>
+            <a href="/privacy">Privacy policy</a>
+        </nav>
+    </header>
+    <main id="main">
+        <h1>Real-time product analytics without third-party tracking</h1>
+        <p>Northwind Analytics shows product teams which users convert, stay and churn — in real time, with data residency in the EU. The dashboard below is the default view every new workspace gets.</p>
+        <img src="/img/dashboard.png" alt="Dashboard showing conversion funnel from signup to activation, with 42% drop-off between steps two and three">
+        <h2>Why teams switch to Northwind</h2>
+        <p>Self-hosting, a 2 KB script and SQL access to every event. The comparison table below summarises the plans.</p>
+        <table>
+            <caption>Plan comparison</caption>
+            <tr><th scope="col">Feature</th><th scope="col">Starter</th><th scope="col">Growth</th></tr>
+            <tr><th scope="row">Monthly events</th><td>1M</td><td>50M</td></tr>
+        </table>
+        <h2>Get a demo</h2>
+        <form action="/demo" method="post">
+            <label for="work-email">Work email</label>
+            <input id="work-email" name="email" type="email" autocomplete="email">
+            <label for="team-size">Team size</label>
+            <select id="team-size" name="teamSize"><option value="1">1–10</option><option value="2">11–50</option></select>
+            <label for="notes">Anything specific you want to see?</label>
+            <textarea id="notes" name="notes"></textarea>
+            <button type="submit">Request demo</button>
+            <button type="button" aria-label="Close dialog">×</button>
+        </form>
+        <section aria-labelledby="security-h">
+            <h2 id="security-h">Security</h2>
+            <p>Read the <a href="/security">security whitepaper</a> for details about our ISO 27001 certification.</p>
+            <button type="button" onclick="location.href='/tour'">Take the product tour</button>
+            <div role="button" tabindex="0" onkeydown="if(event.key==='Enter'){this.click();}" onclick="toggleTour()">Play overview video</div>
+            <iframe src="https://player.example/embed/nw" title="Product tour video player"></iframe>
+            <video autoplay muted loop playsinline src="/media/overview.mp4"></video>
+        </section>
+    </main>
+    <footer>
+        <p>© Northwind Analytics. Read the <a href="/terms">terms of service</a> or the <a href="/changelog">changelog</a>.</p>
+    </footer>
+</body>
+</html>

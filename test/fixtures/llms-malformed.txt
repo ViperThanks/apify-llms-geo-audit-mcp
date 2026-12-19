@@ -1,0 +1,10 @@
+Welcome to Northwind Analytics, the best analytics tool.
+
+### Random heading
+
+https://northwind.example/docs
+
+- [Docs](https://northwind.example/docs)
+
+Some free text that is not a link.
+Some more free text.

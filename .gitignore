@@ -1,0 +1,22 @@
+# build output
+dist/
+*.tsbuildinfo
+
+# dependencies
+node_modules/
+
+# local telemetry / secrets / env
+.env
+.env.*
+*.local
+apify_storage/
+.local/
+billing-dryrun.jsonl
+*.jsonl
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.log
+npm-debug.log*

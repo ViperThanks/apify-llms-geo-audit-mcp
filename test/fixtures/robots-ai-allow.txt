@@ -1,0 +1,24 @@
+# robots.txt for northwind.example — AI crawlers welcome, admin blocked
+User-agent: *
+Disallow: /admin/
+Disallow: /internal/
+Allow: /
+
+# AI search crawlers: explicit allow
+User-agent: OAI-SearchBot
+Allow: /
+
+USER-AGENT: PerplexityBot   # case-insensitive field
+Disallow:
+
+User-agent: Claude-SearchBot
+Allow: /
+Crawl-delay: 1
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+Sitemap: https://northwind.example/sitemap.xml

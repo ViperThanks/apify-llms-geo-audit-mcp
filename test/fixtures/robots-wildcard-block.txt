@@ -1,0 +1,10 @@
+# Block everything by default
+User-agent: *
+Disallow: /
+
+# Perplexity is explicitly welcomed
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: GPTBot
+Disallow: /private    # inline comment
