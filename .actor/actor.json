@@ -1,20 +1,13 @@
 {
-  "actorSchema": 1,
+  "actorSpecification": 1,
   "name": "llms-geo-audit-mcp",
   "title": "GEO + WCAG 2.2 AA Audit MCP Server — llms.txt, AI crawler robots.txt matrix, accessibility quick-check",
   "description": "MCP server for AI agents that audit web pages for AI-search visibility (GEO) and accessibility: checks /llms.txt against the llmstxt.org spec, parses robots.txt for 12 AI crawlers (GPTBot, OAI-SearchBot, ChatGPT-User, ClaudeBot, Claude-SearchBot, anthropic-ai, PerplexityBot, Google-Extended, Applebot-Extended, CCBot, Bytespider, Meta-ExternalAgent) flagging accidental search-crawler blocks, evaluates structured data (title, meta description, canonical, OpenGraph, JSON-LD), runs a 15-rule WCAG 2.2 AA static HTML quick-check with copy-paste HTML patches, and generates a ready-to-deploy /llms.txt draft plus a one-page B2B teaser audit card. Standby mode with pay-per-event pricing ($0.02–$0.03 per tool call); also usable locally over stdio.",
-  "version": "0.1.0",
+  "version": "0.1",
   "buildTag": "latest",
-  "type": "docker",
-  "meta": {
-    "documentationUrl": "https://apify.com/ACTOR_ID/llms-geo-audit-mcp",
-    "categories": ["AI", "DEVELOPER_TOOLS"]
-  },
-  "defaultRunOptions": {
-    "memoryMbytes": 512,
-    "timeoutSecs": 3600
-  },
+  "usesStandbyMode": true,
   "webServerMcpPath": "/mcp",
-  "input": "./input_schema.json",
-  "usageReadMeFilePath": "../README.md"
+  "dockerfile": "../Dockerfile",
+  "readme": "../README.md",
+  "input": "./input_schema.json"
 }
