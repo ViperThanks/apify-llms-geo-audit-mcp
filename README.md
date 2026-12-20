@@ -16,6 +16,20 @@ No charge is made when the input fails schema validation (the handler never runs
 
 ---
 
+## Quick start
+
+Requires Node.js >= 22.18 (CI runs Node 22).
+
+```bash
+npm ci                                   # install from package-lock.json
+npm run build && node dist/stdio.js      # build and start the local stdio MCP server
+SKIP_DOCKER=1 npm test                   # build + test suite without building Docker images
+```
+
+`npm test` without `SKIP_DOCKER=1` also runs the Docker build/smoke test when Docker is available. Run the privacy audit separately with `npm run privacy-audit`.
+
+---
+
 ## Why (the problem)
 
 Two budgets are colliding on the same web pages in 2026:
@@ -153,7 +167,7 @@ The draft is built from the page's real navigation and anchors, classified into 
 
 1. **Link this directory to an Actor** — `.actor/actor.json` already names it (`llms-geo-audit-mcp`, `"webServerMcpPath": "/mcp"`), and `.actor/pay_per_event.json` / `.actor/input_schema.json` carry the pricing and input schema. Verify locally first, then initialise:
    ```bash
-   npm install && npm run build && npm test   # strict build, 80+ tests, Docker smoke test, privacy audit
+   npm ci && npm run build && SKIP_DOCKER=1 npm test   # install, strict build, full test suite (no Docker)
    apify init                                # links the directory to the Actor (creates it on first run)
    ```
 2. **Push the image**: `cd <actor-dir> && apify push`. In the Apify Console open the Actor → **Settings** → enable **Standby mode** (idle timeout 60 s is enough, memory 512 MB), and under **Pricing** confirm the Pay-Per-Event events `tool-call-geo-audit` ($0.02), `tool-call-wcag-quickcheck` ($0.02), `tool-call-llmsteaser-generate` ($0.03) — they must match `.actor/pay_per_event.json` and `src/billing/ppe.ts` exactly.
@@ -175,7 +189,7 @@ Environment: `GEO_MCP_LOG_LEVEL=debug|info|warn|error`, `GEO_MCP_BILLING_LOG=<pa
 
 ```bash
 docker build -t llms-geo-audit-mcp .
-docker run --rm -p 3000:3000 -e ACTOR_WEB_SERVER_PORT=3000 llms-geo-audit-mcp
+docker run --rm -p 127.0.0.1:3000:3000 -e ACTOR_WEB_SERVER_PORT=3000 llms-geo-audit-mcp
 curl -s localhost:3000/health
 ```
 

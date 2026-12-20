@@ -20,3 +20,12 @@ billing-dryrun.jsonl
 .vscode/
 *.log
 npm-debug.log*
+
+# local tooling / secrets / coverage / packages
+.npmrc
+coverage/
+*.tgz
+.claude/
+.codex/
+.cursor/
+.orca/
