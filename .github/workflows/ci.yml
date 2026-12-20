@@ -1,0 +1,86 @@
+# CI for the Standby-mode MCP server: install/build/test/privacy-audit on Linux, plus a Docker build of the
+# release image and a live JSON-RPC smoke test against the running container (scripts/docker-smoke.mjs).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# One run per ref; a newer push supersedes the run still in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CI: 'true'
+  # Always run the meters in dry-run mode (no Actor platform, no charges).
+  APIFY_IS_AT_HOME: '0'
+  # The Docker E2E test (test/docker.test.ts, where present) is covered end-to-end by the docker-smoke job below.
+  SKIP_DOCKER: '1'
+
+jobs:
+  test-and-audit:
+    name: Test & privacy audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (lockfile only)
+        run: npm ci
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Build & test
+        run: npm test
+
+      - name: Privacy audit
+        run: npm run privacy-audit
+
+  docker-smoke:
+    name: Docker build & live /mcp smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SMOKE_IMAGE: mcp-smoke:ci
+      SMOKE_CONTAINER: mcp-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build image
+        run: docker build -t "$SMOKE_IMAGE" .
+
+      # Readiness probe (GET / with the Apify header), GET /health, real POST /mcp initialize (Mcp-Session-Id),
+      # tools/list, tools/call with dry-run billing telemetry, adversarial JSON-RPC / Accept / URL / XML inputs.
+      # The script removes its own container in a finally block; the step below is the safety net.
+      - name: Smoke test (live JSON-RPC against the container)
+        run: node scripts/docker-smoke.mjs "$SMOKE_IMAGE" --name "$SMOKE_CONTAINER"
+
+      - name: Remove smoke container & image
+        if: always()
+        run: |
+          docker rm -f "$SMOKE_CONTAINER" && echo "removed container $SMOKE_CONTAINER"
+          if docker image inspect "$SMOKE_IMAGE" > /dev/null 2>&1; then
+            docker image rm -f "$SMOKE_IMAGE"
+            echo "removed image $SMOKE_IMAGE"
+          else
+            echo "image $SMOKE_IMAGE is not present"
+          fi

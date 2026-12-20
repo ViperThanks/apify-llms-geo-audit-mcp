@@ -25,6 +25,7 @@
     "test": "npm run build && node --import tsx --test test/*.test.ts",
     "test:unit": "npm run build && node --import tsx --test test/ssrf.test.ts test/robots.test.ts test/llmstxt.test.ts test/wcag.test.ts test/geo-audit.test.ts test/generator.test.ts test/ppe.test.ts test/privacy.test.ts",
     "test:docker": "docker build -t apify-llms-geo-audit-mcp:smoke . && node --import tsx --test test/docker.test.ts",
+    "smoke:docker": "docker build -t mcp-smoke:ci . && node scripts/docker-smoke.mjs",
     "privacy-audit": "node scripts/privacy-audit.mjs"
   },
   "dependencies": {

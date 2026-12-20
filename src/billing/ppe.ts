@@ -10,7 +10,7 @@
  * structured JSON-Lines telemetry (in-memory summary + optional file), which is what the E2E tests assert.
  */
 
-import { appendFile, mkdir } from 'node:fs/promises';
+import { appendFile, mkdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { currentRequestId } from './request-context.js';
@@ -132,6 +132,32 @@ export function apifyCharger(): Charger {
     };
 }
 
+/**
+ * Create `dir` together with its missing parents using plain (non-recursive) mkdir calls.
+ * `mkdir(..., { recursive: true })` must be avoided: on Linux procfs it answers ENOENT for a path whose parent
+ * exists and Node then retries forever, which would block every charge behind the telemetry write.
+ */
+async function ensureDirectory(dir: string): Promise<void> {
+    const missing: string[] = [];
+    for (let current = dir; ; current = path.dirname(current)) {
+        const stats = await stat(current).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error;
+            return null;
+        });
+        if (stats) {
+            if (!stats.isDirectory()) throw new Error(`${current} exists and is not a directory`);
+            break;
+        }
+        if (path.dirname(current) === current) throw new Error(`cannot create ${dir}`);
+        missing.push(current);
+    }
+    for (const segment of missing.reverse()) {
+        await mkdir(segment).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'EEXIST') throw error; // created concurrently — fine as long as it is a directory
+        });
+    }
+}
+
 export function createPpeMeter(options: PpeMeterOptions = {}): PpeMeter {
     const mode: BillingMode = options.isAtHome ?? isAtHome() ? 'apify' : 'dry-run';
     const charger: Charger = options.charger ?? apifyCharger();
@@ -157,7 +183,7 @@ export function createPpeMeter(options: PpeMeterOptions = {}): PpeMeter {
         if (!persist) return;
         try {
             if (!dirEnsured) {
-                await mkdir(path.dirname(logPath), { recursive: true });
+                await ensureDirectory(path.dirname(logPath));
                 dirEnsured = true;
             }
             await appendFile(logPath, `${JSON.stringify({ ts: new Date().toISOString(), ...outcome })}\n`, 'utf8');

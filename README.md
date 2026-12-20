@@ -193,7 +193,10 @@ npm run build          # tsc strict build (exit 0)
 npm test               # build + node --test: SSRF, robots, llms.txt, 15 WCAG rules (positive + negative), GEO audit, generator, PPE, privacy, stdio E2E, HTTP standby E2E, Docker build + smoke (container removed afterwards)
 npm run test:unit      # everything except the E2E and Docker tests
 npm run test:docker    # docker build + live smoke test only (SKIP_DOCKER=1 disables it inside npm test)
+npm run smoke:docker   # docker build -t mcp-smoke:ci . + scripts/docker-smoke.mjs: live JSON-RPC smoke test (readiness, health, initialize, tools/call, SSRF / malformed-input checks)
 npm run privacy-audit  # zero-leak scan of the repository (exits 1 on any hit)
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `npm ci`, typecheck, `npm test` (Docker test skipped) and the privacy audit on every push to `main` and every pull request, plus the Docker build + `scripts/docker-smoke.mjs` smoke test against the built image.
 
 Layout: `src/geo` (robots parser, llms.txt grader, structured data, audit), `src/wcag` (15 rules, runner), `src/generator` (llms.txt draft + teaser), `src/net` (SSRF guard, safe fetch), `src/billing` (Pay-Per-Event metering, request context), `src/server.ts` (McpServer with the three tools), `src/http-standby.ts`, `src/stdio.ts`. MIT licensed.

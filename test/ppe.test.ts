@@ -1,6 +1,6 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createPpeMeter, defaultBillingLogPath, EVENT_PRICES_USD, PPE_EVENTS, type Charger } from '../dist/billing/ppe.js';
@@ -100,6 +100,29 @@ test('request id extraction from headers and telemetry path override', async () 
         if (previous === undefined) delete process.env.GEO_MCP_BILLING_LOG;
         else process.env.GEO_MCP_BILLING_LOG = previous;
     }
-    const broken = createPpeMeter({ isAtHome: false, logPath: path.join(tmpdir(), 'definitely', 'not', 'writable', 'x', 'billing.jsonl') });
-    assert.equal((await broken.chargeEvent(PPE_EVENTS.wcagQuickcheck)).ok, true, 'telemetry write failures never break charging');
+});
+
+test('telemetry write failures never break charging: a path below a regular file fails fast on every platform (ENOTDIR)', async (t) => {
+    const notADir = path.join(tmpdir(), `ppe-not-a-dir-${process.pid}`);
+    writeFileSync(notADir, 'regular file');
+    t.after(() => rmSync(notADir, { force: true }));
+    const logPath = path.join(notADir, 'nested', 'billing.jsonl');
+    const broken = createPpeMeter({ isAtHome: false, logPath });
+    assert.equal((await broken.chargeEvent(PPE_EVENTS.wcagQuickcheck)).ok, true);
+    assert.equal(existsSync(logPath), false, 'nothing was written');
+    assert.equal((await broken.chargeEvent(PPE_EVENTS.geoAudit)).ok, true, 'later charges are unaffected');
+    assert.deepEqual(broken.totals(), { events: 2, charged: 0, failures: 0, usd: 0 }, 'in-memory summary keeps working');
+});
+
+test('telemetry directory creation cannot hang: on Linux a procfs path fails fast instead of retrying forever (regression)', async (t) => {
+    if (process.platform !== 'linux') {
+        t.skip('procfs exists only on Linux');
+        return;
+    }
+    // Node's recursive mkdir answers ENOENT on procfs for a path whose parent exists and then retries forever.
+    const hung = createPpeMeter({ isAtHome: false, logPath: `/proc/ppe-${process.pid}/nested/billing.jsonl` });
+    const started = Date.now();
+    assert.equal((await hung.chargeEvent(PPE_EVENTS.wcagQuickcheck)).ok, true);
+    assert.ok(Date.now() - started < 1_000, `charge resolved in ${Date.now() - started}ms`);
+    assert.equal(hung.totals().events, 1);
 });
