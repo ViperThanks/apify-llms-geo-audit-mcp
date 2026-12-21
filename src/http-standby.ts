@@ -1,14 +1,13 @@
 /**
- * Apify Standby Mode HTTP server (also usable locally).
+ * Apify Standby 模式 HTTP 服务器（也可本地运行）。
  *
- *   GET  /            readiness probe — Apify sends this with `x-apify-container-server-readiness-probe`
- *   GET  /health      JSON health + billing summary
- *   POST /mcp         MCP Streamable HTTP (JSON-RPC 2.0); GET /mcp opens the SSE stream; DELETE /mcp ends a session
+ *   GET  /           就绪探针（Apify 会带 `x-apify-container-server-readiness-probe`）
+ *   GET  /health     JSON 健康检查 + 计费汇总
+ *   POST /mcp        MCP Streamable HTTP（JSON-RPC 2.0）；GET /mcp 打开 SSE 流；DELETE /mcp 关闭会话
  *
- * Each MCP session gets its own McpServer + StreamableHTTPServerTransport (in-memory, swept when idle).
- * Every HTTP request runs inside a request scope carrying `X-Actor-Request-ID` so pay-per-event charges
- * are attributed to the calling tenant on multi-tenant Server Actors. Binds 0.0.0.0 when
- * ACTOR_WEB_SERVER_PORT is set (platform contract) or APIFY_IS_AT_HOME=1, 127.0.0.1 otherwise.
+ * 每个 MCP 会话独立持有 McpServer + StreamableHTTPServerTransport（内存态，空闲清扫 + 并发上限）。
+ * 请求目标解析失败返回 400（不崩进程）；每个请求在携带 `X-Actor-Request-ID` 的请求作用域内执行，
+ * 以便多租户 Server Actor 按租户计费。平台契约下绑定 0.0.0.0，否则默认只绑 127.0.0.1。
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -25,6 +24,10 @@ import { PACKAGE_NAME, PACKAGE_VERSION } from './version.js';
 export const MCP_PATH = '/mcp';
 export const READINESS_HEADER = 'x-apify-container-server-readiness-probe';
 export const SESSION_HEADER = 'mcp-session-id';
+/** 并发 MCP 会话默认上限（超出回 503），防止无鉴权的 initialize 把 Standby 实例内存打满。 */
+export const DEFAULT_MAX_SESSIONS = 256;
+/** 无会话 POST 预读 body 的上限（与 SDK 默认 request body 限制同量级）。 */
+const MAX_PREBODY_BYTES = 4 * 1024 * 1024;
 
 export interface StandbyInput {
     mcpJsonResponse?: boolean;
@@ -44,6 +47,8 @@ export interface StandbyOptions {
     sessionIdleMs?: number;
     /** How often the idle sweeper runs. Default 60 seconds. */
     sweepIntervalMs?: number;
+    /** 并发会话上限；达到上限后新的 initialize 返回 503（默认 256）。 */
+    maxSessions?: number;
 }
 
 export interface StandbyStats {
@@ -105,20 +110,76 @@ export function resolveBindHost(explicit?: string): string {
     return '127.0.0.1';
 }
 
+/**
+ * 解析并校验 HTTP request-target（B1）：只接受 origin-form（单个 `/` 开头）或绝对 http(s) URL；
+ * 拒绝 `//`、`//?x`、畸形 IPv6 等会让 `new URL()` 抛 ERR_INVALID_URL 的目标，调用方回 400 而不是让进程退出。
+ */
+export function parseRequestTarget(raw: string | undefined): URL | null {
+    if (typeof raw !== 'string' || raw.length === 0) return null;
+    if (raw.startsWith('//')) return null;
+    try {
+        const parsed = new URL(raw, 'http://localhost');
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+        return parsed;
+    } catch {
+        return null;
+    }
+}
+
+/** 读取请求体文本并限制大小；超过上限时抛错由调用方回 413/400。 */
+function readRawRequestBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let settled = false;
+        req.on('data', (chunk: Buffer) => {
+            if (settled) return;
+            total += chunk.length;
+            if (total > maxBytes) {
+                settled = true;
+                reject(new Error(`request body exceeded ${maxBytes} bytes`));
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            if (settled) return;
+            settled = true;
+            resolve(Buffer.concat(chunks).toString('utf8'));
+        });
+        req.on('error', (error) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+        });
+    });
+}
+
+/** 判断已解析的 JSON-RPC body 是否为 initialize 请求（批量请求不视为 initialize）。 */
+function isInitializePayload(payload: unknown): boolean {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+    return (payload as { method?: unknown }).method === 'initialize';
+}
+
+/** 启动 Standby HTTP 服务：路由分发、会话上限（默认 256，超出 503）、空闲清扫与优雅关闭。 */
 export async function startHttpStandby(options: StandbyOptions = {}): Promise<StandbyHandle> {
     const host = resolveBindHost(options.host);
     const requestedPort = options.port ?? 3000;
     const jsonResponse = options.jsonResponse ?? true;
     const sessionIdleMs = options.sessionIdleMs ?? 30 * 60 * 1000;
     const sweepIntervalMs = options.sweepIntervalMs ?? 60_000;
+    const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
     const meter = options.meter ?? createPpeMeter();
     const serverFactory: (deps: ServerDependencies) => McpServer = options.serverFactory ?? ((deps) => createDefaultMcpServer(deps));
 
     const sessions = new Map<string, Session>();
     const startedAt = new Date();
     let requests = 0;
+    /** 正在初始化的会话占位计数，避免并发 initialize 在 await 期间一起越过上限。 */
+    let pendingSessions = 0;
 
-    const sweeper = setInterval(() => {
+    /** LRU/空闲清扫：超过 sessionIdleMs 未使用的会话先移出 Map 再异步关闭，避免阻塞请求路径。 */
+    const sweepIdleSessions = (): void => {
         const cutoff = Date.now() - sessionIdleMs;
         for (const [id, session] of sessions) {
             if (session.lastUsed < cutoff) {
@@ -128,7 +189,8 @@ export async function startHttpStandby(options: StandbyOptions = {}): Promise<St
                 void session.transport.close().catch(() => undefined);
             }
         }
-    }, sweepIntervalMs);
+    };
+    const sweeper = setInterval(sweepIdleSessions, sweepIntervalMs);
     sweeper.unref();
 
     const landing = () => ({
@@ -146,6 +208,7 @@ export async function startHttpStandby(options: StandbyOptions = {}): Promise<St
     const handleMcp = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
         const requestId = requestIdFromHeaders(req.headers);
         await runWithRequestScope({ requestId }, async () => {
+            const method = (req.method ?? 'GET').toUpperCase();
             const headerValue = req.headers[SESSION_HEADER];
             const sessionId = Array.isArray(headerValue) ? headerValue[0] : headerValue;
             if (typeof sessionId === 'string' && sessionId.length > 0) {
@@ -158,29 +221,64 @@ export async function startHttpStandby(options: StandbyOptions = {}): Promise<St
                 await session.transport.handleRequest(req, res);
                 return;
             }
+            // 无会话请求：只有 POST initialize 才需要实例化 McpServer/transport（其余直接按协议拒绝）。
+            let parsedBody: unknown;
+            if (method === 'POST') {
+                let rawBody: string;
+                try {
+                    rawBody = await readRawRequestBody(req, MAX_PREBODY_BYTES);
+                } catch (error) {
+                    sendJson(res, 413, { jsonrpc: '2.0', error: { code: -32600, message: error instanceof Error ? error.message : 'request body too large' }, id: null }, corsHeaders(req));
+                    return;
+                }
+                try {
+                    parsedBody = rawBody.trim().length > 0 ? JSON.parse(rawBody) : undefined;
+                } catch {
+                    sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error: invalid JSON body' }, id: null }, corsHeaders(req));
+                    return;
+                }
+                if (!isInitializePayload(parsedBody)) {
+                    sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32600, message: 'Bad Request: no valid session ID provided for a non-initialize request' }, id: null }, corsHeaders(req));
+                    return;
+                }
+            } else {
+                sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32000, message: 'Bad Request: Session required' }, id: null }, corsHeaders(req));
+                return;
+            }
+            // 先清扫已过期会话，再检查并发上限（含正在初始化的占位）；超限回 503 且不创建任何 McpServer。
+            sweepIdleSessions();
+            if (sessions.size + pendingSessions >= maxSessions) {
+                logger.warn('mcp session limit reached', { requestId, sessions: sessions.size, maxSessions });
+                sendJson(res, 503, { jsonrpc: '2.0', error: { code: -32000, message: `Server busy: maximum ${maxSessions} concurrent MCP sessions reached` }, id: null }, { ...corsHeaders(req), 'retry-after': '1' });
+                return;
+            }
+            pendingSessions += 1;
             let assignedId: string | undefined;
-            const transport = new StreamableHTTPServerTransport({
-                sessionIdGenerator: () => randomUUID(),
-                enableJsonResponse: jsonResponse,
-                onsessioninitialized: (id) => {
-                    assignedId = id;
-                },
-            });
-            const server = serverFactory({ meter, fetchOptions: options.fetchOptions, fetcherDeps: options.fetcherDeps });
-            transport.onerror = (error) => logger.warn('mcp transport error', { requestId, error: error.message });
-            transport.onclose = () => {
-                if (assignedId) sessions.delete(assignedId);
-            };
-            await server.connect(transport);
+            let server: McpServer | undefined;
+            let transport: StreamableHTTPServerTransport | undefined;
             try {
-                await transport.handleRequest(req, res);
+                transport = new StreamableHTTPServerTransport({
+                    sessionIdGenerator: () => randomUUID(),
+                    enableJsonResponse: jsonResponse,
+                    onsessioninitialized: (id) => {
+                        assignedId = id;
+                    },
+                });
+                server = serverFactory({ meter, fetchOptions: options.fetchOptions, fetcherDeps: options.fetcherDeps });
+                transport.onerror = (error) => logger.warn('mcp transport error', { requestId, error: error.message });
+                transport.onclose = () => {
+                    if (assignedId) sessions.delete(assignedId);
+                };
+                await server.connect(transport);
+                await transport.handleRequest(req, res, parsedBody);
             } finally {
-                if (assignedId) {
+                pendingSessions -= 1;
+                if (assignedId && server && transport) {
                     sessions.set(assignedId, { id: assignedId, transport, server, lastUsed: Date.now() });
                     logger.info('mcp session opened', { sessionId: assignedId, requestId, sessions: sessions.size });
                 } else {
-                    await server.close().catch(() => undefined);
-                    await transport.close().catch(() => undefined);
+                    if (server) await server.close().catch(() => undefined);
+                    if (transport) await transport.close().catch(() => undefined);
                 }
             }
         });
@@ -188,9 +286,23 @@ export async function startHttpStandby(options: StandbyOptions = {}): Promise<St
 
     const httpServer = createServer((req, res) => {
         requests += 1;
-        const url = new URL(req.url ?? '/', 'http://localhost');
         const method = (req.method ?? 'GET').toUpperCase();
         res.setHeader('x-powered-by', `${PACKAGE_NAME}/${PACKAGE_VERSION}`);
+        // B1：request-target 解析放进 try/catch 并做白名单校验；`GET //` 等畸形目标返回 400，不能抛出进程。
+        let url: URL;
+        try {
+            const parsed = parseRequestTarget(req.url);
+            if (!parsed) {
+                logger.warn('invalid http request target', { target: (req.url ?? '').slice(0, 80) });
+                sendJson(res, 400, { error: 'bad_request', message: 'Invalid request target' }, corsHeaders(req));
+                return;
+            }
+            url = parsed;
+        } catch (error) {
+            logger.warn('http request target parse failed', { error: error instanceof Error ? error.message : String(error) });
+            sendJson(res, 400, { error: 'bad_request', message: 'Invalid request target' }, corsHeaders(req));
+            return;
+        }
         if (method === 'OPTIONS') {
             res.writeHead(204, corsHeaders(req));
             res.end();

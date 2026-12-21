@@ -1,7 +1,6 @@
 /**
- * cheerio helpers: raw opening-tag extraction with line numbers (cheerio 1.x nodes carry no source
- * position, so we locate the n-th occurrence of a tag in the original source), accessible-name
- * computation, CSS selector building and URL resolution.
+ * cheerio 辅助工具：源码开标签定位（HtmlSourceIndex 单遍索引，跳过注释与 raw-text 区间）、
+ * 可访问名称近似计算、CSS 选择器生成与 URL 解析。
  */
 
 import type { CheerioAPI } from 'cheerio';
@@ -22,53 +21,126 @@ export function isElement(node: AnyNode | null | undefined): node is Element {
     return !!node && node.type === 'tag';
 }
 
-export function nthOfTag($: CheerioAPI, el: Element): number {
-    const all = $(el.tagName);
-    for (let i = 0; i < all.length; i += 1) {
-        if (all[i] === el) return i;
-    }
-    return -1;
-}
+/** 源码扫描时跳过的 raw-text / RCDATA 标签：其中的 `<tag` 只是文本，不能计入标签偏移索引。 */
+const RAWTEXT_TAGS = new Set(['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext']);
 
-function countNewlines(text: string, upTo: number): number {
-    let lines = 1;
-    for (let i = 0; i < upTo && i < text.length; i += 1) {
-        if (text.charCodeAt(i) === 10) lines += 1;
-    }
-    return lines;
-}
-
-/** Locate the n-th `<tag ...>` opening tag in the raw source and return it with its 1-based line number. */
-export function rawOpenTag(html: string, tagName: string, nth: number): RawTag | null {
-    if (nth < 0) return null;
-    const re = new RegExp(`<${tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\s/>])`, 'gi');
-    let match: RegExpExecArray | null;
-    let index = -1;
-    let seen = -1;
-    re.lastIndex = 0;
-    while ((match = re.exec(html)) !== null) {
-        seen += 1;
-        if (seen === nth) {
-            index = match.index;
-            break;
-        }
-    }
-    if (index < 0) return null;
+/** 在源码中从 `from` 开始寻找当前标签的结束 `>`，跳过引号内的 `>`；找不到返回 -1。 */
+function findTagEnd(html: string, from: number): number {
     let quote: string | null = null;
-    let end = -1;
-    for (let i = index; i < html.length; i += 1) {
+    for (let i = from; i < html.length; i += 1) {
         const ch = html[i];
         if (quote) {
             if (ch === quote) quote = null;
         } else if (ch === '"' || ch === "'") {
             quote = ch;
         } else if (ch === '>') {
-            end = i;
-            break;
+            return i;
         }
     }
-    if (end < 0) return null;
-    return { tag: html.slice(index, end + 1), index, line: countNewlines(html, index) };
+    return -1;
+}
+
+/**
+ * HTML 源码开标签单遍索引。
+ *
+ * cheerio/parse5 节点不带源码位置，旧实现每次定位都对全文做一次正则扫描（每条违规 O(n)，整体 O(n²)）。
+ * 这里一次性扫描源码，跳过 HTML 注释、声明以及 script/style/textarea 等 raw-text 区间，记录每个开标签的
+ * 字节偏移与 1 起始行号；之后按「标签名 + DOM 序数」定位为 O(1)。
+ */
+export class HtmlSourceIndex {
+    private readonly locations = new Map<string, Array<{ index: number; line: number }>>();
+
+    constructor(private readonly html: string) {
+        this.scan();
+    }
+
+    /** 单遍扫描源码并建立 `<tagName> → [{index,line}]` 索引；注释/raw-text 内的伪标签会被跳过。 */
+    private scan(): void {
+        const html = this.html;
+        const length = html.length;
+        let i = 0;
+        let line = 1;
+        let countedUpTo = 0;
+        const advanceLineTo = (position: number): void => {
+            for (let k = countedUpTo; k < position; k += 1) {
+                if (html.charCodeAt(k) === 10) line += 1;
+            }
+            countedUpTo = position;
+        };
+        while (i < length) {
+            const lt = html.indexOf('<', i);
+            if (lt < 0) break;
+            if (html.startsWith('<!--', lt)) {
+                const end = html.indexOf('-->', lt + 4);
+                i = end < 0 ? length : end + 3;
+                continue;
+            }
+            if (html.startsWith('<!', lt) || html.startsWith('<?', lt)) {
+                const end = html.indexOf('>', lt + 2);
+                i = end < 0 ? length : end + 1;
+                continue;
+            }
+            const next = html[lt + 1];
+            if (next === '/') {
+                const end = findTagEnd(html, lt + 2);
+                i = end < 0 ? length : end + 1;
+                continue;
+            }
+            if (!next || !/[A-Za-z]/.test(next)) {
+                i = lt + 1;
+                continue;
+            }
+            let nameEnd = lt + 1;
+            while (nameEnd < length && /[A-Za-z0-9:-]/.test(html[nameEnd])) nameEnd += 1;
+            const afterName = html[nameEnd];
+            if (afterName !== undefined && !/[\s/>]/.test(afterName)) {
+                i = lt + 1;
+                continue;
+            }
+            const tagName = html.slice(lt + 1, nameEnd).toLowerCase();
+            const end = findTagEnd(html, nameEnd);
+            advanceLineTo(lt);
+            let list = this.locations.get(tagName);
+            if (!list) {
+                list = [];
+                this.locations.set(tagName, list);
+            }
+            list.push({ index: lt, line });
+            if (end < 0) {
+                i = length;
+                continue;
+            }
+            const openEnd = end + 1;
+            if (RAWTEXT_TAGS.has(tagName)) {
+                const closeRe = new RegExp(`</${tagName}(?=[\\s/>])`, 'ig');
+                closeRe.lastIndex = openEnd;
+                const closing = closeRe.exec(html);
+                if (!closing) {
+                    i = length;
+                    continue;
+                }
+                const closeEnd = findTagEnd(html, closing.index + 1);
+                i = closeEnd < 0 ? length : closeEnd + 1;
+            } else {
+                i = openEnd;
+            }
+        }
+    }
+
+    /** 取指定标签第 nth 个（0 起始，按 DOM 顺序）开标签的源码片段、字节偏移与行号；缺失返回 null。 */
+    locate(tagName: string, nth: number): RawTag | null {
+        if (nth < 0) return null;
+        const entry = this.locations.get(tagName.toLowerCase())?.[nth];
+        if (!entry) return null;
+        const end = findTagEnd(this.html, entry.index + 1);
+        if (end < 0) return null;
+        return { tag: this.html.slice(entry.index, end + 1), index: entry.index, line: entry.line };
+    }
+}
+
+/** 兼容旧调用：按标签名与序数定位开标签（内部会构建一次单遍索引，不再是 O(n) 全文正则）。 */
+export function rawOpenTag(html: string, tagName: string, nth: number): RawTag | null {
+    return new HtmlSourceIndex(html).locate(tagName, nth);
 }
 
 function escapeAttr(value: string): string {

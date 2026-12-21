@@ -1,16 +1,27 @@
 /**
  * WCAG 2.2 AA quick-check runner: executes the 15 static rules, attaches selector / line / snippet and a
  * copy-paste patch to every violation, and derives the 0–100 quick score.
+ *
+ * 性能与输出上限（2026-12 R1 审计 B2/S6）：
+ *   - 源码定位改用 HtmlSourceIndex 单遍索引（注释 / script 等 raw-text 区间不计入），避免每条违规 O(n) 扫描导致 O(n²)；
+ *   - 每条规则执行之间让出事件循环（setImmediate），长页面分析期间 /health 等请求仍可响应；
+ *   - structuredContent.violations 按「每规则 200 / 总量 500」截断，summary 与评分仍按全量计数，输出 truncated + totalCount。
  */
 
 import { load } from 'cheerio';
-import { buildOpenTag, cssSelector, nthOfTag, outerSnippet, rawOpenTag } from '../util/html.js';
+import { buildOpenTag, cssSelector, HtmlSourceIndex, isElement, outerSnippet } from '../util/html.js';
 import { roundTo } from '../util/text.js';
 import { IMPACT_ORDER, IMPACT_WEIGHT, RULE_COUNT, WCAG_RULES, type RawViolation, type WcagRule } from './rules.js';
 import type { WcagQuickcheckOutput, WcagViolationDto } from '../schemas.js';
+import type { Element } from 'domhandler';
 
 export const WCAG_DISCLAIMER =
     'Static HTML quick-check only: it complements — does not replace — manual keyboard navigation (Tab / Enter / Escape), screen-reader testing (VoiceOver, NVDA), contrast measurement, focus visibility and user testing required for a full WCAG 2.2 AA / EN 301 549 conformance assessment. Not legal advice.';
+
+/** structuredContent 中每条规则最多保留的违规明细数（全量计数仍用于评分与 summary）。 */
+export const WCAG_MAX_VIOLATIONS_PER_RULE = 200;
+/** structuredContent.violations 总量上限，防止 1 MiB 输入放大成数 MB 响应。 */
+export const WCAG_MAX_VIOLATIONS = 500;
 
 export interface QuickcheckOptions {
     url?: string | null;
@@ -18,9 +29,44 @@ export interface QuickcheckOptions {
     includePassed?: boolean;
 }
 
-export function describeViolation($: ReturnType<typeof load>, html: string, rule: WcagRule, raw: RawViolation): WcagViolationDto {
-    const nth = nthOfTag($, raw.element);
-    const located = rawOpenTag(html, raw.element.tagName, nth);
+export interface WcagRuleRunResult {
+    violations: WcagViolationDto[];
+    perRule: Array<{ rule: WcagRule; count: number }>;
+    /** 截断前的违规总数（全量）。 */
+    totalCount: number;
+    /** 输出是否因上限被截断。 */
+    truncated: boolean;
+}
+
+/** 让出事件循环，使 HTTP 健康检查与其它会话在长页面分析期间仍能调度。 */
+function yieldToEventLoop(): Promise<void> {
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** 建立 DOM 元素 → 同类标签序号（0 起始）的 WeakMap，供 O(1) 源码定位使用。 */
+function indexDocumentElements($: ReturnType<typeof load>): WeakMap<Element, number> {
+    const counters = new Map<string, number>();
+    const nthByElement = new WeakMap<Element, number>();
+    $('*').each((_i, node) => {
+        if (!isElement(node)) return;
+        const name = node.tagName.toLowerCase();
+        const next = counters.get(name) ?? 0;
+        nthByElement.set(node, next);
+        counters.set(name, next + 1);
+    });
+    return nthByElement;
+}
+
+/** 把单条原始违规描述为 DTO：selector/行号/片段/patch 一次算好，行号来自单遍源码索引。 */
+export function describeViolation(
+    $: ReturnType<typeof load>,
+    rule: WcagRule,
+    raw: RawViolation,
+    sourceIndex: HtmlSourceIndex,
+    nthByElement: WeakMap<Element, number>,
+): WcagViolationDto {
+    const nth = nthByElement.get(raw.element) ?? -1;
+    const located = sourceIndex.locate(raw.element.tagName, nth);
     const before = located?.tag ?? buildOpenTag(raw.element);
     return {
         ruleId: rule.id,
@@ -37,19 +83,31 @@ export function describeViolation($: ReturnType<typeof load>, html: string, rule
     };
 }
 
-export function runWcagRules(html: string): { violations: WcagViolationDto[]; perRule: Array<{ rule: WcagRule; count: number }> } {
+/**
+ * 异步执行全部 15 条规则。
+ * 每条规则之间让出事件循环；perRule.count 保留全量计数，violations 明细按上限截断。
+ */
+export async function runWcagRules(html: string): Promise<WcagRuleRunResult> {
     const $ = load(html);
+    const sourceIndex = new HtmlSourceIndex(html);
+    const nthByElement = indexDocumentElements($);
     const violations: WcagViolationDto[] = [];
     const perRule: Array<{ rule: WcagRule; count: number }> = [];
     for (const rule of WCAG_RULES) {
+        await yieldToEventLoop();
         const raw = rule.run({ $, html });
         perRule.push({ rule, count: raw.length });
-        raw.forEach((item) => violations.push(describeViolation($, html, rule, item)));
+        for (const item of raw.slice(0, WCAG_MAX_VIOLATIONS_PER_RULE)) {
+            violations.push(describeViolation($, rule, item, sourceIndex, nthByElement));
+        }
     }
     violations.sort((a, b) => IMPACT_ORDER[a.impact] - IMPACT_ORDER[b.impact] || WCAG_RULES.findIndex((r) => r.id === a.ruleId) - WCAG_RULES.findIndex((r) => r.id === b.ruleId) || (a.line ?? Number.MAX_SAFE_INTEGER) - (b.line ?? Number.MAX_SAFE_INTEGER));
-    return { violations, perRule };
+    const totalCount = perRule.reduce((sum, entry) => sum + entry.count, 0);
+    if (violations.length > WCAG_MAX_VIOLATIONS) violations.length = WCAG_MAX_VIOLATIONS;
+    return { violations, perRule, totalCount, truncated: violations.length < totalCount };
 }
 
+/** 按规则 impact 权重与实例数计算 0–100 分（单规则最多按 3 倍权重扣分，使用全量 count）。 */
 export function scoreFromPerRule(perRule: Array<{ rule: WcagRule; count: number }>): number {
     let penalty = 0;
     for (const { rule, count } of perRule) {
@@ -59,15 +117,24 @@ export function scoreFromPerRule(perRule: Array<{ rule: WcagRule; count: number 
     return Math.max(0, Math.round(100 - roundTo(penalty, 2)));
 }
 
-export function runWcagQuickcheck(html: string, options: QuickcheckOptions): Omit<WcagQuickcheckOutput, 'billing'> {
-    const { violations, perRule } = runWcagRules(html);
+/** 汇总各规则的 impact 与全量 count，确保截断不影响 summary 计数与评分。 */
+function summarizeByImpact(perRule: Array<{ rule: WcagRule; count: number }>): { critical: number; serious: number; moderate: number } {
+    const totals = { critical: 0, serious: 0, moderate: 0 };
+    for (const { rule, count } of perRule) totals[rule.impact] += count;
+    return totals;
+}
+
+/** 异步执行 15 条规则并组装输出：summary/score 用全量计数，violations 明细受上限截断并标记 truncated/totalCount。 */
+export async function runWcagQuickcheck(html: string, options: QuickcheckOptions): Promise<Omit<WcagQuickcheckOutput, 'billing'>> {
+    const { violations, perRule, totalCount, truncated } = await runWcagRules(html);
     const $ = load(html);
     const pageTitle = $('title').first().text().replace(/\s+/g, ' ').trim() || null;
+    const impactTotals = summarizeByImpact(perRule);
     const summary = {
-        critical: violations.filter((v) => v.impact === 'critical').length,
-        serious: violations.filter((v) => v.impact === 'serious').length,
-        moderate: violations.filter((v) => v.impact === 'moderate').length,
-        violations: violations.length,
+        critical: impactTotals.critical,
+        serious: impactTotals.serious,
+        moderate: impactTotals.moderate,
+        violations: totalCount,
         rulesTriggered: perRule.filter((r) => r.count > 0).length,
         rulesChecked: RULE_COUNT,
     };
@@ -78,6 +145,8 @@ export function runWcagQuickcheck(html: string, options: QuickcheckOptions): Omi
         summary,
         violations,
         passedRules: options.includePassed === false ? [] : passedRules,
+        truncated,
+        totalCount,
         disclaimer: WCAG_DISCLAIMER,
     };
 }

@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startHttpStandby, resolveBindHost, MCP_PATH, READINESS_HEADER, SESSION_HEADER, type StandbyHandle } from '../dist/http-standby.js';
 import { createPpeMeter } from '../dist/billing/ppe.js';
+import { createDefaultMcpServer } from '../dist/server.js';
 import { ACTOR_REQUEST_ID_HEADER } from '../dist/billing/request-context.js';
 import { PAGE_BROKEN, PAGE_CLEAN, ROBOTS_AI_ALLOW } from './helpers.js';
 
@@ -123,7 +125,7 @@ test('real HTTP standby: readiness probe, health, MCP initialize + tools/list + 
     const badAccept = await fetch(`${base}${MCP_PATH}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/plain' }, body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'initialize', params: {} }) });
     assert.equal(badAccept.status, 406);
     const badJson = await fetch(`${base}${MCP_PATH}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: ACCEPT }, body: 'not json' });
-    assert.ok(badJson.status === 400 || badJson.status === 500);
+    assert.equal(badJson.status, 400);
 
     const healthAfter = (await (await fetch(`${base}/health`)).json()) as any;
     assert.equal(healthAfter.billing.events, 4);
@@ -263,4 +265,120 @@ test('spawned dist/http-standby.js honours ACTOR_WEB_SERVER_PORT, serves the rea
     assert.match(stderr, /"message":"shutting down"/);
     assert.match(stderr, /listening",\"host\":\"0\.0\.0\.0\"/, 'ACTOR_WEB_SERVER_PORT binds 0.0.0.0');
     assert.equal(stdout, '', 'stdout stays silent in HTTP mode (logs go to stderr)');
+});
+
+
+/** 通过原始 TCP 发送畸形 HTTP request-target（fetch 会规范化路径，无法复现 `GET //`）。 */
+function rawHttpRequest(port: number, raw: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const socket = connect(port, '127.0.0.1');
+        let data = '';
+        const timer = setTimeout(() => {
+            socket.destroy();
+            resolve(data);
+        }, 3_000);
+        socket.on('data', (chunk) => {
+            data += chunk.toString('utf8');
+        });
+        socket.on('end', () => {
+            clearTimeout(timer);
+            resolve(data);
+        });
+        socket.on('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+        socket.write(raw);
+    });
+}
+
+test('malformed request-targets (GET // and friends) return 400 and never crash the standby process (B1)', async (t) => {
+    const { handle } = await startStandby(t, true);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const targets = ['//', '//[::1', 'http://[::1', '//[', 'http://a b/', '//?x'];
+    for (const target of targets) {
+        const response = await rawHttpRequest(handle.port, `GET ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
+        assert.match(response, /^HTTP\/1\.1 400 /, `expected 400 for target ${target}, got: ${response.slice(0, 120)}`);
+    }
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.status, 200, 'server is still alive after malformed request targets');
+    assert.equal(((await health.json()) as any).health, 'ok');
+
+    // 真实子进程同样不退出（覆盖 dist/http-standby.js 入口）
+    const port = await freePort();
+    const child = spawn(process.execPath, [path.join(ROOT, 'dist', 'http-standby.js')], {
+        cwd: ROOT,
+        env: { ...process.env, APIFY_IS_AT_HOME: '0', ACTOR_WEB_SERVER_PORT: String(port), GEO_MCP_LOG_LEVEL: 'error' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+    }) as ChildProcessWithoutNullStreams;
+    t.after(() => {
+        if (child.exitCode === null) child.kill('SIGKILL');
+    });
+    await waitForHealth(`http://127.0.0.1:${port}/health`);
+    const crashed = await rawHttpRequest(port, 'GET // HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+    assert.match(crashed, /^HTTP\/1\.1 400 /);
+    assert.equal(child.exitCode, null, 'process did not exit on GET //');
+    const alive = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(alive.status, 200);
+    const exited = new Promise<number | null>((resolve) => child.once('exit', resolve));
+    child.kill('SIGTERM');
+    const code = await Promise.race([exited, new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000))]);
+    assert.equal(code, 0);
+});
+
+test('session cap returns 503 and non-initialize POST without a session never instantiates a server (S2)', async (t) => {
+    const billingLog = tempLog(t);
+    let factories = 0;
+    const handle = await startHttpStandby({
+        port: 0,
+        host: '127.0.0.1',
+        jsonResponse: true,
+        maxSessions: 2,
+        meter: createPpeMeter({ isAtHome: false, logPath: billingLog }),
+        serverFactory: (deps) => {
+            factories += 1;
+            return createDefaultMcpServer(deps);
+        },
+    });
+    t.after(() => handle.close());
+    const base = `http://127.0.0.1:${handle.port}`;
+
+    const nonInit = await post(`${base}${MCP_PATH}`, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+    assert.equal(nonInit.status, 400);
+    assert.equal(factories, 0, 'rejected before creating McpServer/transport');
+    assert.equal(handle.stats().sessions, 0);
+
+    const first = await initialize(base);
+    const second = await initialize(base);
+    assert.ok(first && second && first !== second);
+    assert.equal(factories, 2);
+    assert.equal(handle.stats().sessions, 2);
+
+    const third = await post(`${base}${MCP_PATH}`, { jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: PROTOCOL, capabilities: {}, clientInfo: { name: 'e2e-http', version: '1' } } });
+    assert.equal(third.status, 503);
+    assert.equal(third.headers.get('retry-after'), '1');
+    const body = (await third.json()) as any;
+    assert.match(body.error.message, /maximum 2 concurrent MCP sessions/);
+    assert.equal(factories, 2, 'session cap rejects before instantiating another server');
+    assert.equal(handle.stats().sessions, 2);
+});
+
+test('quickcheck on a large HTML payload yields the event loop: /health stays responsive and output is truncated (B2)', async (t) => {
+    const { handle } = await startStandby(t, true);
+    const base = `http://127.0.0.1:${handle.port}`;
+    const sessionId = await initialize(base);
+    const huge = `<!doctype html><html lang="en"><head><title>Large</title><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><main id="main"><h1>Large</h1>${'<img src="/x.png">'.repeat(8000)}</main></body></html>`;
+    const callPromise = post(`${base}${MCP_PATH}`, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'quickcheck_wcag22_html', arguments: { html: huge, includePassed: false } } }, { [SESSION_HEADER]: sessionId });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const healthStarted = Date.now();
+    const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1_500) });
+    const healthLatency = Date.now() - healthStarted;
+    assert.equal(health.status, 200, 'health endpoint answered while the quickcheck was running');
+    assert.ok(healthLatency < 1_500, `/health took ${healthLatency}ms`);
+    const body = (await (await callPromise).json()) as any;
+    const out = body.result.structuredContent;
+    assert.equal(out.summary.violations, 8000);
+    assert.equal(out.totalCount, 8000);
+    assert.equal(out.truncated, true);
+    assert.ok(out.violations.length <= 500);
 });

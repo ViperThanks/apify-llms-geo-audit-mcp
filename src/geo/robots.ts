@@ -220,12 +220,14 @@ export function evaluateCrawlers(parsed: ParsedRobots, path = '/'): CrawlerVerdi
     });
 }
 
-export function summarizeCrawlers(verdicts: CrawlerVerdict[]): { allowed: number; blocked: number; accidentalSearchBlocks: number; blockedTokens: string[] } {
+/** 汇总 robots 评估结果；正常评估时 unknown 恒为 0（未知状态由 audit 层单独填写）。 */
+export function summarizeCrawlers(verdicts: CrawlerVerdict[]): { allowed: number; blocked: number; accidentalSearchBlocks: number; blockedTokens: string[]; unknown: number } {
     const blocked = verdicts.filter((v) => !v.allowed);
     return {
         allowed: verdicts.length - blocked.length,
         blocked: blocked.length,
         accidentalSearchBlocks: blocked.filter((v) => v.accidentalSearchBlock).length,
         blockedTokens: blocked.map((v) => v.crawler),
+        unknown: 0,
     };
 }

@@ -19,7 +19,10 @@ const BillingEventSchema = z.object({
 
 export const BillingSchema = z.object({
     mode: z.enum(['apify', 'dry-run']),
+    /** 实际扣费金额；dry-run 模式恒为 null（未发生真实扣费）。 */
     chargedUsd: z.number().nullable(),
+    /** 按事件单价计算的名义金额：dry-run 时表示「若在 Apify 上会扣多少」，不改变 chargedUsd 口径。 */
+    wouldChargeUsd: z.number(),
     events: z.array(BillingEventSchema),
 });
 
@@ -99,7 +102,8 @@ export const AuditGeoOutputSchema = z.object({
         warnings: z.array(z.string()),
     }),
     crawlerMatrix: z.array(CrawlerVerdictSchema),
-    crawlerSummary: z.object({ allowed: z.number().int(), blocked: z.number().int(), accidentalSearchBlocks: z.number().int(), blockedTokens: z.array(z.string()) }),
+    // 未知口径：robots 状态非 ok 时 allowed/blocked 归零，unknown 记录未评估的爬虫数量（不让未知策略表现为 12/12）。
+    crawlerSummary: z.object({ allowed: z.number().int(), blocked: z.number().int(), accidentalSearchBlocks: z.number().int(), blockedTokens: z.array(z.string()), unknown: z.number().int() }),
     llmsTxt: z.object({
         present: z.boolean(),
         status: z.enum(['present', 'missing', 'not-provided', 'error']),
@@ -210,8 +214,13 @@ export const WcagQuickcheckOutputSchema = z.object({
         rulesTriggered: z.number().int(),
         rulesChecked: z.number().int(),
     }),
+    /** 明细列表；超过每规则 200 / 总量 500 上限时被截断，完整计数见 summary 与 totalCount。 */
     violations: z.array(WcagViolationSchema),
     passedRules: z.array(z.object({ ruleId: z.string(), ruleName: z.string(), criterion: z.string() })),
+    /** violations 是否因输出上限被截断。 */
+    truncated: z.boolean(),
+    /** 截断前的违规总数。 */
+    totalCount: z.number().int(),
     disclaimer: z.string(),
     billing: BillingSchema,
 });

@@ -1,8 +1,9 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import http, { createServer, type IncomingMessage } from 'node:http';
 import { checkUrl, classifyIp, classifyHostname, parseIpv6, SsrfError, assertPublicUrl, isPublicUrl } from '../dist/net/ssrf.js';
-import { createSafeFetcher, DEFAULT_SAFE_FETCH_OPTIONS, type SafeFetcherDeps } from '../dist/net/safe-fetch.js';
+import { Readable } from 'node:stream';
+import { createPinnedLookup, createSafeFetcher, DEFAULT_SAFE_FETCH_OPTIONS, type SafeFetcherDeps } from '../dist/net/safe-fetch.js';
 
 const PUBLIC_DOC_ADDRESS = [{ address: '203.0.113.10', family: 4 }];
 
@@ -223,4 +224,112 @@ test('safeFetch rejects hostnames that resolve to private addresses and DNS fail
         throw new Error('lookup must not be called for IP literals');
     }));
     assert.equal((await ipLiteral('http://203.0.113.10/')).ok, true);
+});
+
+
+test('pinned DNS lookup returns only validated addresses and enforces the requested family (S3)', () => {
+    const lookup = createPinnedLookup([{ address: '203.0.113.10', family: 4 }]);
+    const single = (options: Record<string, unknown>): Promise<{ error: Error | null; address: unknown; family?: number }> =>
+        new Promise((resolve) => {
+            lookup('rebind.example', options as never, (error, address, family) => resolve({ error, address, family }));
+        });
+    return (async () => {
+        const v4 = await single({ family: 4 });
+        assert.equal(v4.error, null);
+        assert.equal(v4.address, '203.0.113.10');
+        assert.equal(v4.family, 4);
+        const ipv4String = await single({ family: 'IPv4' });
+        assert.equal(ipv4String.address, '203.0.113.10');
+        const all = await single({ all: true, family: 0 });
+        assert.deepEqual(all.address, [{ address: '203.0.113.10', family: 4 }]);
+        const v6 = await single({ family: 6 });
+        assert.ok(v6.error instanceof Error, 'family mismatch fails instead of falling back to system DNS');
+        assert.equal((v6.error as NodeJS.ErrnoException).code, 'ENOTFOUND');
+    })();
+});
+
+test('safeFetch pins the validated address into the Node request options and never re-resolves the hostname (S3)', async () => {
+    let lookups = 0;
+    let capturedLookup: SafeFetcherDeps['lookup'] | undefined;
+    let pinnedResult: unknown;
+    const fetcher = createSafeFetcher(
+        {},
+        {
+            lookup: async () => {
+                lookups += 1;
+                return [{ address: '203.0.113.10', family: 4 }];
+            },
+            requestImpl: (url, options, callback) => {
+                capturedLookup = options.lookup as never;
+                const body = Readable.from([Buffer.from('pinned body')]);
+                Object.assign(body, { statusCode: 200, headers: { 'content-type': 'text/plain', 'content-length': String('pinned body'.length) } });
+                callback(body as unknown as IncomingMessage);
+                return { on: () => undefined, end: () => undefined } as never;
+            },
+        },
+    );
+    // 先直接验证注入的 lookup 返回校验后的地址
+    const result = await fetcher('http://rebind.example/page');
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.text, 'pinned body');
+    assert.equal(lookups, 1, 'validation lookup ran exactly once');
+    assert.ok(capturedLookup, 'request options must carry the pinned lookup');
+    await new Promise<void>((resolve) => {
+        (capturedLookup as (host: string, options: Record<string, unknown>, cb: (err: unknown, address: unknown, family?: number) => void) => void)('rebind.example', { family: 4 }, (error, address, family) => {
+            pinnedResult = { error, address, family };
+            resolve();
+        });
+    });
+    assert.deepEqual(pinnedResult, { error: null, address: '203.0.113.10', family: 4 });
+});
+
+
+test('safeFetch Node path reads bounded bodies and follows redirects over real HTTP sockets with the pinned lookup present', async (t) => {
+    const server = createServer((req, res) => {
+        if (req.url === '/start') {
+            res.writeHead(302, { location: '/final' });
+            res.end('redirect body that must be discarded');
+            return;
+        }
+        if (req.url === '/huge') {
+            res.writeHead(200, { 'content-length': '999999' });
+            res.end('x');
+            return;
+        }
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end('final body');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as { port: number }).port;
+    let sawLookup = false;
+    const fetcher = createSafeFetcher(
+        {},
+        {
+            lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+            requestImpl: (url, options, callback) => {
+                if (typeof options.lookup === 'function') sawLookup = true;
+                // 测试垫片：把 rebind.example 的请求转到本地回环服务器，保留路径与其它选项（含 pinned lookup 断言）
+                return http.request(new URL(`http://127.0.0.1:${port}${url.pathname}`), { ...options, lookup: undefined }, callback);
+            },
+        },
+    );
+    const result = await fetcher('http://rebind.example/start');
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.text, 'final body');
+    assert.equal(result.url, 'http://rebind.example/final');
+    assert.equal(result.redirects, 1);
+    assert.equal(sawLookup, true, 'node path receives the pinned lookup');
+
+    // 按声明 Content-Length 预检超限
+    const tooBig = createSafeFetcher(
+        { maxBytes: 1024 },
+        {
+            lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+            requestImpl: (url, options, callback) => http.request(new URL(`http://127.0.0.1:${port}${url.pathname}`), { ...options, lookup: undefined }, callback),
+        },
+    );
+    const capped = await tooBig('http://rebind.example/huge');
+    assert.equal(capped.ok, false);
+    assert.equal(capped.errorCode, 'TOO_LARGE');
 });

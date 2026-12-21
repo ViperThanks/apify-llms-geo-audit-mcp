@@ -1,6 +1,6 @@
 /**
- * GEO / AI-search readiness audit: robots.txt AI-crawler matrix + llms.txt compliance + structured data &
- * extractability, composed into a 0–100 score, A–F grade and prioritised findings with fix snippets.
+ * GEO / AI 搜索就绪度审计：robots.txt AI 爬虫矩阵、llms.txt 规范评分、结构化数据与可提取性，
+ * 汇总为 0–100 分、A–F 等级与带修复片段的优先级 findings。
  */
 
 import { load } from 'cheerio';
@@ -18,7 +18,11 @@ export interface GeoAuditDeps {
 type RobotsStatus = AuditGeoOutput['robots']['status'];
 type LlmsStatus = AuditGeoOutput['llmsTxt']['status'];
 
-interface Material {
+/**
+ * 审计所需的全部输入素材（live 抓取结果或 offline 传入内容）。
+ * generator 与 audit 共用同一份 Material，避免 live 模式把抓取失败降级成 offline 语义而丢失 finding。
+ */
+export interface GeoAuditMaterial {
     mode: 'live' | 'offline';
     url: string;
     html: string | null;
@@ -36,6 +40,9 @@ interface Material {
     fetchedAt: string | null;
 }
 
+/** gatherGeoMaterial 接受的最小输入形状（AuditGeoInput 与 GenerateInput 均满足）。 */
+export type GeoMaterialInput = Pick<AuditGeoInput, 'url' | 'baseUrl' | 'html' | 'robotsTxt' | 'llmsTxt' | 'llmsFullTxt' | 'timeoutMs' | 'maxBytes'>;
+
 function siteUrl(base: string, pathname: string): string {
     try {
         return new URL(pathname, base).href;
@@ -44,7 +51,11 @@ function siteUrl(base: string, pathname: string): string {
     }
 }
 
-async function gather(input: AuditGeoInput, fetcher: SafeFetcher): Promise<Material> {
+/**
+ * 抓取 live 素材或规范化 offline 输入。
+ * HTTP 404 记为 missing，其余失败记为 error；页面失败保留 pageStatus/pageError 供 P0 finding 使用。
+ */
+export async function gatherGeoMaterial(input: GeoMaterialInput, fetcher: SafeFetcher): Promise<GeoAuditMaterial> {
     if (typeof input.url === 'string' && input.url.trim()) {
         const page = await fetcher(input.url.trim(), { accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5', timeoutMs: input.timeoutMs, maxBytes: input.maxBytes });
         const base = page.url || input.url.trim();
@@ -118,9 +129,14 @@ const LLMS_TEMPLATE = (title: string, summary: string, base: string): string => 
 
 - [Plans and pricing](${siteUrl(base, '/pricing')}): What each plan includes and who it is for.`;
 
+/** 对外入口：抓取素材后执行审计；generator 可复用 gatherGeoMaterial + auditGeoFromMaterial 避免重复抓取。 */
 export async function auditGeoAiReadiness(input: AuditGeoInput, deps: GeoAuditDeps = {}): Promise<AuditGeoOutput> {
     const fetcher = deps.fetcher ?? safeFetch;
-    const material = await gather(input, fetcher);
+    return auditGeoFromMaterial(await gatherGeoMaterial(input, fetcher));
+}
+
+/** 基于已确定的 Material 执行全部 GEO 分析（纯同步、确定性）。 */
+export function auditGeoFromMaterial(material: GeoAuditMaterial): AuditGeoOutput {
     const findings: GeoFinding[] = [];
 
     const $ = load(material.html ?? '');
@@ -145,7 +161,11 @@ export async function auditGeoAiReadiness(input: AuditGeoInput, deps: GeoAuditDe
             accidentalSearchBlock: false,
         }));
     }
-    const crawlerSummary = summarizeCrawlers(matrix);
+    // robots.txt 状态非 ok（missing/not-provided/error）时不能对外表现为 12/12 已允许：计数归零并记入 unknown。
+    const crawlerSummary =
+        material.robotsStatus === 'ok'
+            ? summarizeCrawlers(matrix)
+            : { allowed: 0, blocked: 0, accidentalSearchBlocks: 0, blockedTokens: [], unknown: AI_CRAWLERS.length };
     let crawlerPoints = 30;
     if (material.robotsStatus !== 'ok') crawlerPoints = 0;
     for (const verdict of matrix) {
@@ -441,7 +461,7 @@ export async function auditGeoAiReadiness(input: AuditGeoInput, deps: GeoAuditDe
         structuredData: structured,
         findings,
         checked: { crawlers: AI_CRAWLERS.length, crawlerTokens: AI_CRAWLERS.map((c) => c.token), llmsTxtSpec: 'llmstxt.org', rulesVerifiedOn: RULES_VERIFIED_ON },
-        billing: { mode: 'dry-run', chargedUsd: null, events: [] },
+        billing: { mode: 'dry-run', chargedUsd: null, wouldChargeUsd: 0, events: [] },
     };
 }
 

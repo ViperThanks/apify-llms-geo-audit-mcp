@@ -78,7 +78,7 @@ test('generate_llms_txt_and_teaser is deterministic, produces the two deliverabl
     assert.match(first.teaser, /\| \*\*100\/100\*\* \(grade A\) \| \*\*100\/100\*\* \| 12\/12 \| /);
     assert.match(first.teaser, /## Draft `\/llms\.txt`\n\n```markdown\n# Northwind Analytics/);
     assert.match(first.teaser, /not legal advice/);
-    const validated = GenerateOutputSchema.safeParse({ ...first, billing: { mode: 'dry-run', chargedUsd: null, events: [] } });
+    const validated = GenerateOutputSchema.safeParse({ ...first, billing: { mode: 'dry-run', chargedUsd: null, wouldChargeUsd: 0, events: [] } });
     assert.equal(validated.success, true, validated.error?.message);
 
     const overridden = await generateLlmsTxtAndTeaser({ ...input, brandName: 'Northwind', tagline: 'Analytics for product teams.' });
@@ -115,7 +115,7 @@ test('broken page: the teaser highlights the top 3 evidence-backed GEO + WCAG re
 test('red-flag ranking mixes GEO and WCAG by severity with a stable order', async () => {
     const geo = await auditGeoAiReadiness({ baseUrl: BASE_URL, html: PAGE_CLEAN, robotsTxt: 'User-agent: *\nAllow: /\n\nUser-agent: Claude-SearchBot\nDisallow: /', llmsTxt: LLMS_VALID });
     assert.deepEqual(geo.findings.filter((f) => f.priority === 'P0').map((f) => f.id), ['ROBOTS-SEARCH-BLOCK-CLAUDE-SEARCHBOT']);
-    const wcag = runWcagQuickcheck(PAGE_CLEAN.replace('<img src="/img/dashboard.png" alt="Dashboard', '<img data-x="Dashboard').replace('alt="">', 'title="">'), { mode: 'html' });
+    const wcag = await runWcagQuickcheck(PAGE_CLEAN.replace('<img src="/img/dashboard.png" alt="Dashboard', '<img data-x="Dashboard').replace('alt="">', 'title="">'), { mode: 'html' });
     assert.ok(wcag.violations.some((v) => v.ruleId === 'img-alt'));
     const flags = collectRedFlags(geo, wcag);
     assert.equal(flags.length, 3);
@@ -142,7 +142,97 @@ test('live mode uses the injected SSRF-guarded fetcher for the page, robots.txt 
     const output = await generateLlmsTxtAndTeaser({ url: BASE_URL }, { fetcher });
     assert.equal(output.target.mode, 'live');
     assert.equal(output.target.url, BASE_URL);
-    assert.deepEqual(calls, [BASE_URL, 'https://northwind.example/robots.txt', 'https://northwind.example/llms.txt']);
+    assert.deepEqual([...calls].sort(), [BASE_URL, 'https://northwind.example/llms-full.txt', 'https://northwind.example/llms.txt', 'https://northwind.example/robots.txt'].sort());
     assert.equal(output.scores.geoScore, 100);
     assert.equal(output.existingLlmsTxt.grade, 'A');
+});
+
+test('teaser never asserts crawlers are allowed when robots.txt is unknown; missing robots is described as default-allow (S4)', async () => {
+    // offline 未提供 robotsTxt：策略未知，不能出现 "All tracked AI search crawlers are allowed"，也不能是 12/12
+    const unknown = await generateLlmsTxtAndTeaser({ baseUrl: BASE_URL, html: PAGE_CLEAN, llmsTxt: LLMS_VALID });
+    assert.doesNotMatch(unknown.teaser, /All tracked AI search crawlers are allowed/);
+    assert.doesNotMatch(unknown.teaser, /AI search crawlers are allowed \(\d+\/\d+\)/);
+    assert.match(unknown.teaser, /robots\.txt was not supplied/);
+    assert.match(unknown.teaser, /AI-crawler policy is unknown/);
+    assert.doesNotMatch(unknown.teaser, /\| 12\/12 \|/);
+    assert.ok(unknown.topRedFlags.every((flag) => !/AI search crawlers are allowed/.test(flag.title)));
+    assert.ok(unknown.topRedFlags.some((flag) => /robots\.txt was not supplied/.test(flag.title)));
+    assert.equal(unknown.scores.crawlersAllowed, 0, 'unknown robots must not report 12 allowed');
+
+    // live 404：missing 分支说「无 robots.txt，默认允许」，而不是断言已按 robots.txt 允许
+    const calls: string[] = [];
+    const missingFetcher = createSafeFetcher({}, {
+        fetchImpl: async (url) => {
+            calls.push(String(url));
+            if (String(url) === BASE_URL) return new Response(PAGE_CLEAN, { status: 200 });
+            if (String(url).endsWith('/llms.txt')) return new Response(LLMS_VALID, { status: 200 });
+            return new Response('not found', { status: 404 });
+        },
+        lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+    });
+    const missing = await generateLlmsTxtAndTeaser({ url: BASE_URL }, { fetcher: missingFetcher });
+    assert.match(missing.teaser, /No robots\.txt was found \(HTTP 404\): AI crawlers are allowed by default/);
+    assert.doesNotMatch(missing.teaser, /All tracked AI search crawlers are allowed by robots\.txt/);
+    assert.match(missing.teaser, /\| not set \|/);
+    assert.ok(missing.topRedFlags.some((flag) => /No robots\.txt — AI crawlers are allowed by default/.test(flag.title)));
+
+    // live robots 503：error 分支记为未知
+    const errorFetcher = createSafeFetcher({}, {
+        fetchImpl: async (url) => {
+            if (String(url) === BASE_URL) return new Response(PAGE_CLEAN, { status: 200 });
+            if (String(url).endsWith('/robots.txt')) return new Response('unavailable', { status: 503 });
+            if (String(url).endsWith('/llms.txt')) return new Response(LLMS_VALID, { status: 200 });
+            return new Response('nf', { status: 404 });
+        },
+        lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+    });
+    const errored = await generateLlmsTxtAndTeaser({ url: BASE_URL }, { fetcher: errorFetcher });
+    assert.doesNotMatch(errored.teaser, /All tracked AI search crawlers are allowed/);
+    assert.match(errored.teaser, /robots\.txt could not be read \(HTTP 503\) — AI-crawler policy is unknown/);
+    assert.match(errored.teaser, /\| unknown \|/);
+});
+
+test('live mode preserves fetch failures as real GEO findings instead of offline semantics (S5)', async () => {
+    const fetcher = createSafeFetcher({}, {
+        fetchImpl: async (url) => {
+            if (String(url) === BASE_URL) return new Response('boom', { status: 503 });
+            if (String(url).endsWith('/robots.txt')) return new Response('nope', { status: 403 });
+            if (String(url).endsWith('/llms.txt')) return new Response('nope', { status: 500 });
+            return new Response('nf', { status: 404 });
+        },
+        lookup: async () => [{ address: '203.0.113.10', family: 4 }],
+    });
+    const output = await generateLlmsTxtAndTeaser({ url: BASE_URL }, { fetcher });
+    assert.equal(output.target.mode, 'live');
+    assert.ok(output.topRedFlags.some((flag) => flag.source === 'GEO' && flag.priority === 'P0' && /Page could not be fetched \(HTTP 503\)/.test(flag.title)), 'PAGE-FETCH-FAILED is surfaced as a P0 red flag');
+    assert.doesNotMatch(output.teaser, /offline audit/);
+    assert.match(output.teaser, /robots\.txt could not be read \(HTTP 403\)/);
+    assert.match(output.teaser, /\/llms\.txt` could not be read \(HTTP 500\)/);
+
+    // SSRF 拒绝在 live 模式下同样保留为 P0 finding，而不是压成 offline 的 “not supplied”
+    const blocked = await generateLlmsTxtAndTeaser({ url: 'http://127.0.0.1:9/' });
+    assert.equal(blocked.target.mode, 'live');
+    assert.ok(blocked.topRedFlags.some((flag) => flag.priority === 'P0' && /Page could not be fetched/.test(flag.title)));
+    assert.doesNotMatch(blocked.teaser, /was not supplied for the offline audit/);
+});
+
+test('llms.txt draft escapes markdown syntax in anchor labels and keeps every link same-origin (S7)', async () => {
+    const malicious = `<!doctype html><html lang="en"><head><title>Acme — Docs and pricing</title><meta name="description" content="Acme documentation and pricing for teams, with guides, references and plans explained clearly for buyers."><link rel="canonical" href="https://northwind.example/"></head><body><nav><a href="/docs/start">Getting started](https://evil.example/x)</a><a href="/pricing">Plans (2026)</a><a href="https://evil.example/takeover">External takeover</a></nav><main id="main"><h1>Acme</h1><p>Content.</p></main></body></html>`;
+    const output = await generateLlmsTxtAndTeaser({ baseUrl: BASE_URL, html: malicious, robotsTxt: ROBOTS_AI_ALLOW, llmsTxt: LLMS_VALID });
+    const parsed = parseLlmsTxt(output.llmsTxt);
+    assert.equal(parsed.compliant, true, parsed.specIssues.join('; '));
+    const hrefs = parsed.sections.flatMap((section) => section.links.map((link) => link.href));
+    assert.ok(hrefs.length >= 2);
+    for (const href of hrefs) {
+        assert.ok(href.startsWith('https://northwind.example/'), `link escaped to third-party host: ${href}`);
+    }
+    assert.ok(!hrefs.some((href) => href.includes('evil.example')), 'no third-party link target in the draft');
+    assert.ok(!output.llmsTxt.includes('](https://evil.example'), 'raw markdown link injection is removed');
+    assert.ok(parsed.sections.flatMap((s) => s.links).some((link) => /Getting started/.test(link.label)));
+});
+
+test('live fetch rejection via SSRF guard still yields a live teaser with a P0 fetch finding', async () => {
+    const output = await generateLlmsTxtAndTeaser({ url: 'http://127.0.0.1:9/' });
+    assert.equal(output.target.mode, 'live');
+    assert.ok(output.topRedFlags.some((flag) => flag.priority === 'P0' && /Page could not be fetched/.test(flag.title)));
 });

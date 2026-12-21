@@ -12,7 +12,7 @@
 | `quickcheck_wcag22_html` | `tool-call-wcag-quickcheck` | **$0.02 / call** |
 | `generate_llms_txt_and_teaser` | `tool-call-llmsteaser-generate` | **$0.03 / call** |
 
-No charge is made when the input fails schema validation (the handler never runs). Every successful charge is returned in the `billing` block of the result.
+No charge is made when the input fails schema validation (the handler never runs). Every successful charge is returned in the `billing` block of the result: `chargedUsd` is the real charge (`null` in dry-run mode) and `wouldChargeUsd` is the nominal amount at the event price.
 
 ---
 
@@ -79,7 +79,7 @@ Agency audits cost €1,500–$5,000 and take weeks. This MCP server gives an ag
     { "id": "ROBOTS-SEARCH-BLOCK-OAI-SEARCHBOT", "priority": "P0", "category": "robots", "title": "OAI-SearchBot (OpenAI) is blocked — the site cannot appear in ChatGPT search", "detail": "…", "evidence": "wildcard-disallow — Disallow: / (line 3)", "fix": "User-agent: OAI-SearchBot\nAllow: /" }
   ],
   "checked": { "crawlers": 12, "crawlerTokens": ["…"], "llmsTxtSpec": "llmstxt.org", "rulesVerifiedOn": "2026-12" },
-  "billing": { "mode": "apify", "chargedUsd": 0.02, "events": [{ "eventName": "tool-call-geo-audit", "count": 1, "chargedCount": 1, "eventPriceUsd": 0.02 }] }
+  "billing": { "mode": "apify", "chargedUsd": 0.02, "wouldChargeUsd": 0.02, "events": [{ "eventName": "tool-call-geo-audit", "count": 1, "chargedCount": 1, "eventPriceUsd": 0.02 }] }
 }
 ```
 
@@ -128,11 +128,12 @@ Agency audits cost €1,500–$5,000 and take weeks. This MCP server gives an ag
     }
   ],
   "passedRules": [{ "ruleId": "doc-title", "ruleName": "Page title", "criterion": "2.4.2" }],
+  "truncated": false, "totalCount": 10,
   "disclaimer": "Static HTML quick-check only: it complements — does not replace — manual keyboard navigation … Not legal advice."
 }
 ```
 
-**Score:** 100 − Σ per-rule weight (critical 20, serious 10, moderate 4) × min(1 + 0.5 × (instances − 1), 3). A clean page scores 100.
+**Score:** 100 − Σ per-rule weight (critical 20, serious 10, moderate 4) × min(1 + 0.5 × (instances − 1), 3). A clean page scores 100. `structuredContent.violations` is capped at 200 per rule and 500 in total (`truncated: true` + `totalCount`); `summary` and the score always use the full counts, and analysis yields to the event loop between rules.
 
 ### 3. `generate_llms_txt_and_teaser`
 
@@ -173,7 +174,7 @@ The draft is built from the page's real navigation and anchors, classified into 
 2. **Push the image**: `cd <actor-dir> && apify push`. In the Apify Console open the Actor → **Settings** → enable **Standby mode** (idle timeout 60 s is enough, memory 512 MB), and under **Pricing** confirm the Pay-Per-Event events `tool-call-geo-audit` ($0.02), `tool-call-wcag-quickcheck` ($0.02), `tool-call-llmsteaser-generate` ($0.03) — they must match `.actor/pay_per_event.json` and `src/billing/ppe.ts` exactly.
 3. **Connect any MCP client** to `https://mcp.apify.com/<actor-id>/llms-geo-audit-mcp` (Claude, Cursor, or the Apify MCP gateway / `mcp-remote`). Each `tools/call` is charged through `Actor.charge()` **before** the work runs; the `X-Actor-Request-ID` header sent by the platform is forwarded so multi-tenant Standby Actors bill the right caller. A failed charge returns an `isError` result and never serves unpaid work.
 
-`GET /` is the readiness probe (also answers the `x-apify-container-server-readiness-probe` header), `GET /health` returns JSON with the billing summary, `POST /mcp` speaks Streamable HTTP (JSON responses by default; set Actor input `mcpJsonResponse=false` for SSE), `GET /mcp` opens the standalone SSE stream, `DELETE /mcp` ends a session. Idle sessions are swept after 30 minutes and SIGTERM shuts the server down gracefully.
+`GET /` is the readiness probe (also answers the `x-apify-container-server-readiness-probe` header), `GET /health` returns JSON with the billing summary, `POST /mcp` speaks Streamable HTTP (JSON responses by default; set Actor input `mcpJsonResponse=false` for SSE), `GET /mcp` opens the standalone SSE stream, `DELETE /mcp` ends a session. Idle sessions are swept after 30 minutes, concurrent sessions are capped (default 256, excess `initialize` returns 503), and SIGTERM shuts the server down gracefully.
 
 ### Locally (stdio)
 
@@ -195,7 +196,7 @@ curl -s localhost:3000/health
 
 ## Safety, privacy and limits
 
-- **SSRF guard on every fetch**: only public `http(s)` URLs — loopback (`127.0.0.0/8`, `::1`), RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`), CGNAT, multicast/reserved ranges, IPv4-mapped IPv6 forms and internal hostnames (`localhost`, `*.local`, `*.internal`, `*.arpa`, single-label hosts) are rejected before any request; every redirect hop is re-validated and the hostname's DNS answers must be public too. 8 s timeout, 1 MiB response cap, 5 redirects, a polite `User-Agent`, no cookies, no JavaScript execution. Pass raw `html` for anything that must stay offline.
+- **SSRF guard on every fetch**: only public `http(s)` URLs — loopback (`127.0.0.0/8`, `::1`), RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`), CGNAT, multicast/reserved ranges, IPv4-mapped IPv6 forms and internal hostnames (`localhost`, `*.local`, `*.internal`, `*.arpa`, single-label hosts) are rejected before any request; every redirect hop is re-validated and the hostname's DNS answers must be public too; the validated address is pinned into the actual connection lookup (no second DNS resolution / rebinding window). 8 s timeout, 1 MiB response cap, 5 redirects, a polite `User-Agent`, no cookies, no JavaScript execution. Pass raw `html` for anything that must stay offline.
 - **No data is stored** by the Actor beyond the in-memory session and the dry-run telemetry file (local mode only).
 - **Static analysis is a first pass.** The quick-check covers the rule-derivable part of WCAG 2.2 AA; keyboard operation, screen-reader output, contrast, focus visibility and user testing need a human pass for an EAA / EN 301 549 conformance statement. Results are technical findings and fix suggestions, not legal advice. `Google-Extended` and `Applebot-Extended` are opt-in controls, not crawlers; blocking training crawlers (`GPTBot`, `CCBot`, …) may be deliberate and is reported as P2 "intentional?".
 - The crawler list, llmstxt.org rules and WCAG mappings were last reviewed in 2026-12 (`checked.rulesVerifiedOn`).
