@@ -1,6 +1,6 @@
 /** Package/version constants shared by the server, transports and billing telemetry. */
 export const PACKAGE_NAME = 'apify-llms-geo-audit-mcp';
-export const PACKAGE_VERSION = '0.1.0';
+export const PACKAGE_VERSION = '0.1.1';
 export const SERVER_NAME = 'llms-geo-audit-mcp';
 
 /** Polite crawler user-agent used for every outbound HTTP request. */

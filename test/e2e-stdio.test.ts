@@ -106,7 +106,7 @@ test('real stdio MCP roundtrip: initialize -> tools/list -> tools/call x3 with P
     });
     assert.equal(init.protocolVersion, '2025-06-18');
     assert.equal(init.serverInfo.name, 'llms-geo-audit-mcp');
-    assert.equal(init.serverInfo.version, '0.1.0');
+    assert.equal(init.serverInfo.version, '0.1.1');
     assert.ok(init.capabilities.tools, 'tools capability advertised');
     assert.ok(typeof init.instructions === 'string' && init.instructions.includes('audit_geo_ai_readiness'));
     client.notify('notifications/initialized');
@@ -135,7 +135,7 @@ test('real stdio MCP roundtrip: initialize -> tools/list -> tools/call x3 with P
     assert.equal(audited.structuredContent.grade, 'F');
     assert.equal(audited.structuredContent.crawlerMatrix.length, 12);
     assert.ok(audited.structuredContent.findings.some((f: any) => f.id === 'ROBOTS-SEARCH-BLOCK-OAI-SEARCHBOT' && f.priority === 'P0'));
-    assert.deepEqual(audited.structuredContent.billing, { mode: 'dry-run', chargedUsd: 0.02, events: [{ eventName: 'tool-call-geo-audit', count: 1, chargedCount: 1, eventPriceUsd: 0.02 }] });
+    assert.deepEqual(audited.structuredContent.billing, { mode: 'dry-run', chargedUsd: null, wouldChargeUsd: 0.02, events: [{ eventName: 'tool-call-geo-audit', count: 1, chargedCount: 1, eventPriceUsd: 0.02 }] });
     assert.equal(audited.content[0].type, 'text');
     assert.match(audited.content[0].text, /GEO audit for https:\/\/northwind\.example\/ \(offline\)/);
     assert.match(audited.content[0].text, /GEO score: \d+\/100 \(grade F\)/);
@@ -152,6 +152,7 @@ test('real stdio MCP roundtrip: initialize -> tools/list -> tools/call x3 with P
     const wcagClean = await client.request('tools/call', { name: 'quickcheck_wcag22_html', arguments: { html: PAGE_CLEAN, url: 'https://northwind.example/' } });
     assert.equal(wcagClean.structuredContent.wcagQuickScore, 100);
     assert.equal(wcagClean.structuredContent.passedRules.length, 15);
+    assert.deepEqual(wcagClean.structuredContent.billing, { mode: 'dry-run', chargedUsd: null, wouldChargeUsd: 0.02, events: [{ eventName: 'tool-call-wcag-quickcheck', count: 1, chargedCount: 1, eventPriceUsd: 0.02 }] });
     assert.equal(wcagClean.structuredContent.target.mode, 'html', 'url only labels the report when html is given');
 
     // 3c. llms.txt draft + teaser on the clean page

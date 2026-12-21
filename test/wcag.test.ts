@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { runWcagQuickcheck, runWcagRules, scoreFromPerRule, WCAG_DISCLAIMER } from '../dist/wcag/quickcheck.js';
+import { runWcagQuickcheck, runWcagRules, scoreFromPerRule, WCAG_DISCLAIMER, WCAG_MAX_VIOLATIONS, WCAG_MAX_VIOLATIONS_PER_RULE } from '../dist/wcag/quickcheck.js';
 import { RULE_COUNT, WCAG_RULES } from '../dist/wcag/rules.js';
 import { WcagQuickcheckOutputSchema } from '../dist/schemas.js';
 import { PAGE_BROKEN, PAGE_CLEAN } from './helpers.js';
@@ -10,8 +10,8 @@ const doc = (body: string, head = '<meta name="viewport" content="width=device-w
 const inMain = (body: string): string => `<main id="main"><h1>Page heading</h1>${body}</main>`;
 const inMainNoH1 = (body: string): string => `<main id="main">${body}</main>`;
 
-function idsOf(html: string): string[] {
-    return runWcagRules(html).violations.map((v) => v.ruleId);
+async function idsOf(html: string): Promise<string[]> {
+    return (await runWcagRules(html)).violations.map((v) => v.ruleId);
 }
 
 test('there are 15 rules, each mapped to an exact WCAG 2.2 success criterion', () => {
@@ -156,8 +156,8 @@ const cases: Array<{ id: string; criterion: string; bad: string; good: string; c
 ];
 
 for (const ruleCase of cases) {
-    test(`rule ${ruleCase.id} (${ruleCase.criterion}): positive case triggers exactly this criterion with a copy-paste patch`, () => {
-        const { violations, perRule } = runWcagRules(ruleCase.bad);
+    test(`rule ${ruleCase.id} (${ruleCase.criterion}): positive case triggers exactly this criterion with a copy-paste patch`, async () => {
+        const { violations, perRule } = await runWcagRules(ruleCase.bad);
         const mine = violations.filter((v) => v.ruleId === ruleCase.id);
         assert.ok(mine.length > 0, `expected ${ruleCase.id} to trigger; got ${violations.map((v) => v.ruleId).join(', ')}`);
         assert.ok(mine.every((v) => v.criterion === ruleCase.criterion));
@@ -169,15 +169,15 @@ for (const ruleCase of cases) {
         assert.deepEqual(others, [], `only ${ruleCase.id} should trigger, also got: ${others.join(', ')}`);
     });
 
-    test(`rule ${ruleCase.id} (${ruleCase.criterion}): negative case does not trigger`, () => {
-        const ids = idsOf(ruleCase.good);
+    test(`rule ${ruleCase.id} (${ruleCase.criterion}): negative case does not trigger`, async () => {
+        const ids = await idsOf(ruleCase.good);
         assert.ok(!ids.includes(ruleCase.id), `${ruleCase.id} must not trigger on accessible HTML`);
         assert.deepEqual(ids, [], `clean snippet should have no violations, got: ${ids.join(', ')}`);
     });
 }
 
-test('skipped heading level and missing h1 are both reported under 1.3.1', () => {
-    const { violations } = runWcagRules(doc('<h2>No h1 above</h2><h4>skip</h4>'));
+test('skipped heading level and missing h1 are both reported under 1.3.1', async () => {
+    const { violations } = await runWcagRules(doc('<h2>No h1 above</h2><h4>skip</h4>'));
     const headings = violations.filter((v) => v.ruleId === 'heading-order');
     assert.equal(headings.length, 2);
     assert.ok(headings.some((v) => /No <h1>/.test(v.message)));
@@ -185,8 +185,8 @@ test('skipped heading level and missing h1 are both reported under 1.3.1', () =>
     assert.equal(headings.find((v) => /h2 to h4/.test(v.message))?.patch.after, '<h3>');
 });
 
-test('clean accessible page: score 100, zero violations, all 15 rules passed, disclaimer present, output validates against the schema', () => {
-    const result = runWcagQuickcheck(PAGE_CLEAN, { url: 'https://northwind.example/', mode: 'html' });
+test('clean accessible page: score 100, zero violations, all 15 rules passed, disclaimer present, output validates against the schema', async () => {
+    const result = await runWcagQuickcheck(PAGE_CLEAN, { url: 'https://northwind.example/', mode: 'html' });
     assert.equal(result.violations.length, 0, result.violations.map((v) => `${v.ruleId}: ${v.message}`).join('\n'));
     assert.equal(result.wcagQuickScore, 100);
     assert.deepEqual(result.summary, { critical: 0, serious: 0, moderate: 0, violations: 0, rulesTriggered: 0, rulesChecked: 15 });
@@ -196,14 +196,14 @@ test('clean accessible page: score 100, zero violations, all 15 rules passed, di
     assert.equal(result.disclaimer, WCAG_DISCLAIMER);
     assert.match(result.disclaimer, /complements — does not replace — manual keyboard/);
     assert.match(result.disclaimer, /screen-reader/);
-    const validated = WcagQuickcheckOutputSchema.safeParse({ ...result, billing: { mode: 'dry-run', chargedUsd: null, events: [] } });
+    const validated = WcagQuickcheckOutputSchema.safeParse({ ...result, billing: { mode: 'dry-run', chargedUsd: null, wouldChargeUsd: 0, events: [] } });
     assert.equal(validated.success, true, validated.error?.message);
-    const hidden = runWcagQuickcheck(PAGE_CLEAN, { mode: 'html', includePassed: false });
+    const hidden = await runWcagQuickcheck(PAGE_CLEAN, { mode: 'html', includePassed: false });
     assert.equal(hidden.passedRules.length, 0);
 });
 
-test('broken page: every expected rule fires, violations are sorted critical → serious → moderate and lines map to the source', () => {
-    const result = runWcagQuickcheck(PAGE_BROKEN, { url: 'https://northwind.example/', mode: 'live' });
+test('broken page: every expected rule fires, violations are sorted critical → serious → moderate and lines map to the source', async () => {
+    const result = await runWcagQuickcheck(PAGE_BROKEN, { url: 'https://northwind.example/', mode: 'live' });
     const byRule = new Map<string, typeof result.violations>();
     for (const v of result.violations) byRule.set(v.ruleId, [...(byRule.get(v.ruleId) ?? []), v]);
     const expected: Record<string, number> = { 'html-lang': 1, 'doc-title': 1, 'viewport-zoom': 1, 'img-alt': 2, 'form-label': 4, 'empty-links-buttons': 1, 'positive-tabindex': 1, 'clickable-div': 3, 'main-landmark-skip': 1, 'heading-order': 1, 'iframe-title': 1, 'duplicate-ids': 1, 'link-text': 2, 'table-headers': 1, 'media-autoplay': 2 };
@@ -230,12 +230,123 @@ test('broken page: every expected rule fires, violations are sorted critical →
     assert.equal(dup?.line, 39);
 });
 
-test('score formula: per-rule weight scaled by instance count, capped at 3x, never below 0', () => {
-    const one = runWcagRules(doc(inMain('<p>x</p>'), undefined, ''));
+test('score formula: per-rule weight scaled by instance count, capped at 3x, never below 0', async () => {
+    const one = await runWcagRules(doc(inMain('<p>x</p>'), undefined, ''));
     assert.equal(scoreFromPerRule(one.perRule), 90, 'one serious rule');
-    const twoCritical = runWcagRules(doc(inMain('<img src="/x.png"><input name="q">')));
+    const twoCritical = await runWcagRules(doc(inMain('<img src="/x.png"><input name="q">')));
     assert.equal(scoreFromPerRule(twoCritical.perRule), 60);
-    const many = runWcagRules(doc(inMain('<img src="/1.png"><img src="/2.png"><img src="/3.png"><img src="/4.png"><img src="/5.png"><img src="/6.png"><img src="/7.png">')));
+    const many = await runWcagRules(doc(inMain('<img src="/1.png"><img src="/2.png"><img src="/3.png"><img src="/4.png"><img src="/5.png"><img src="/6.png"><img src="/7.png">')));
     assert.equal(many.perRule.find((r) => r.rule.id === 'img-alt')?.count, 7);
     assert.equal(scoreFromPerRule(many.perRule), 100 - 20 * 3, '7 instances cap at 3x the critical weight');
+});
+
+
+test('selector injection: ids containing quotes do not crash form-label or duplicate-ids rules', async () => {
+    const html = doc(inMain(`<input id='a"b' type="text"><p id='q"r'>first</p><p id='q"r'>second</p>`));
+    const { violations } = await runWcagRules(html);
+    const formLabel = violations.filter((v) => v.ruleId === 'form-label');
+    assert.equal(formLabel.length, 1, 'quoted id without matching label still reports instead of throwing');
+    assert.match(formLabel[0].message, /has no associated label/);
+    const dups = violations.filter((v) => v.ruleId === 'duplicate-ids');
+    assert.equal(dups.length, 1);
+    assert.match(dups[0].message, /Duplicate id="q"r"/);
+    assert.ok(dups[0].patch.after.startsWith('<p id="q&quot;r-2">'));
+    // 带引号的 id 也能通过属性相等匹配到 label[for]
+    const labelled = await runWcagRules(doc(inMain(`<label for='a"b'>Quoted</label><input id='a"b' type="text">`)));
+    assert.equal(labelled.violations.filter((v) => v.ruleId === 'form-label').length, 0);
+});
+
+test('line numbers and patch.before skip HTML comments and raw-text script contents (S6)', async () => {
+    const html = [
+        '<!doctype html>',
+        '<html lang="en">',
+        '<head><title>Line test</title><meta name="viewport" content="width=device-width, initial-scale=1"></head>',
+        '<body>',
+        '<!-- <img src="/commented.png"> -->',
+        '<script>const template = "<img src=\\"/scripted.png\\">";</script>',
+        '<main id="main"><h1>Heading</h1>',
+        '    <IMG SRC="/real.png">',
+        '</main>',
+        '</body>',
+        '</html>',
+    ].join('\n');
+    const { violations } = await runWcagRules(html);
+    const img = violations.filter((v) => v.ruleId === 'img-alt');
+    assert.equal(img.length, 1);
+    assert.equal(img[0].line, 8, 'line points at the real <img>, not the commented/scripted ones');
+    assert.equal(img[0].patch.before, '<IMG SRC="/real.png">');
+});
+
+test('large input: violations are capped per rule and overall, while summary and totalCount keep full counts (B2)', async () => {
+    const count = 1200;
+    const imgs = Array.from({ length: count }, (_, i) => `<img src="/i-${i}.png">`).join('');
+    const html = doc(inMain(imgs));
+    const result = await runWcagQuickcheck(html, { mode: 'html', includePassed: false });
+    assert.equal(result.summary.violations, count, 'summary counts all violations');
+    assert.equal(result.totalCount, count);
+    assert.equal(result.truncated, true);
+    assert.ok(result.violations.length <= WCAG_MAX_VIOLATIONS);
+    assert.equal(result.violations.filter((v) => v.ruleId === 'img-alt').length, WCAG_MAX_VIOLATIONS_PER_RULE);
+    assert.equal(result.summary.critical, count);
+    assert.equal(result.wcagQuickScore, 40, 'score still uses full per-rule count (3x cap on critical 20)');
+    const small = await runWcagQuickcheck(PAGE_CLEAN, { mode: 'html' });
+    assert.equal(small.truncated, false);
+    assert.equal(small.totalCount, 0);
+});
+
+
+test('S6 residual N1: a tag discarded by parse5 inside <select> must not shift the real image line/patch.before', async () => {
+    const html = [
+        '<!doctype html>',
+        '<html lang="en">',
+        '<head><title>Select test</title><meta name="viewport" content="width=device-width, initial-scale=1"></head>',
+        '<body>',
+        '<main id="main"><h1>Heading</h1>',
+        '<select name="pick">',
+        '  <option>One</option>',
+        '  <img src="/sel.png">',
+        '</select>',
+        '<img src="/real7.png">',
+        '</main>',
+        '</body>',
+        '</html>',
+    ].join('\n');
+    const { violations } = await runWcagRules(html);
+    const imgs = violations.filter((v) => v.ruleId === 'img-alt');
+    assert.equal(imgs.length, 1, 'parse5 drops the img inside <select>; only the real image remains in the DOM');
+    assert.equal(imgs[0].patch.before, '<img src="/real7.png">', 'patch.before comes from the DOM element, never the discarded tag');
+    assert.ok(!imgs[0].patch.before.includes('/sel.png'));
+    assert.notEqual(imgs[0].line, 8, 'must not report the discarded img line');
+    assert.ok(imgs[0].line === null || (html.split('\n')[imgs[0].line - 1] ?? '').includes('src="/real7.png"'), 'when a line is reported it must point at the real image');
+});
+
+test('S6 residual N1: svg > title parses child markup as elements, keeping both img line numbers and patch.before aligned', async () => {
+    const html = [
+        '<!doctype html>',
+        '<html lang="en">',
+        '<head><title>SVG title test</title><meta name="viewport" content="width=device-width, initial-scale=1"></head>',
+        '<body>',
+        '<main id="main"><h1>Heading</h1>',
+        '<svg>',
+        '  <title>',
+        '    <img src="/svt.png">',
+        '  </title>',
+        '</svg>',
+        '<img src="/real8.png">',
+        '</main>',
+        '</body>',
+        '</html>',
+    ].join('\n');
+    const { violations } = await runWcagRules(html);
+    const imgs = violations.filter((v) => v.ruleId === 'img-alt');
+    assert.equal(imgs.length, 2);
+    const lines = html.split('\n');
+    for (const violation of imgs) {
+        const src = /src="([^"]+)"/.exec(violation.message)?.[1];
+        assert.ok(src, `message should carry the img src: ${violation.message}`);
+        assert.equal(violation.patch.before, `<img src="${src}">`, 'patch.before must match the element in the message');
+        assert.ok(violation.line !== null, 'svg > title elements must still be locatable');
+        assert.ok((lines[violation.line - 1] ?? '').includes(`src="${src}"`), `line ${violation.line} should point at ${src}`);
+    }
+    assert.deepEqual(imgs.map((v) => v.line), [8, 11]);
 });

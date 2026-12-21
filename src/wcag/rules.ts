@@ -62,9 +62,15 @@ function isFilenameAlt(alt: string, src: string | undefined): boolean {
     return false;
 }
 
+/** 判断是否存在 `label[for]` 指向该 id；用属性相等过滤而非拼接选择器，避免页面可控 id 注入/抛错。 */
+function hasLabelFor($: CheerioAPI, id: string): boolean {
+    return $('label').toArray().some((label) => attr(label, 'for') === id);
+}
+
+/** 表单控件可访问标签判定：label[for]/包裹 label/aria-label/labelledby/title/input[type=image] alt 任一满足即可。 */
 function hasLabel($: CheerioAPI, el: Element): { ok: boolean; reason?: string } {
     const id = attr(el, 'id');
-    if (id && $(`label[for="${id}"]`).length > 0) return { ok: true };
+    if (id && hasLabelFor($, id)) return { ok: true };
     let parent: Element | null = el;
     while (parent) {
         if (parent.tagName === 'label') return { ok: true };
@@ -395,6 +401,7 @@ export const WCAG_RULES: readonly WcagRule[] = [
         },
     },
     {
+        // 重复 id 规则：id 可能含引号，查询引用关系时不能用选择器拼接（防注入）。
         id: 'duplicate-ids',
         name: 'Duplicate ids',
         criterion: '4.1.2',
@@ -414,7 +421,13 @@ export const WCAG_RULES: readonly WcagRule[] = [
                     seen.set(id, el);
                     return;
                 }
-                const references = [`label[for="${id}"]`, `[aria-labelledby~="${id}"]`, `a[href="#${id}"]`].filter((sel) => $(sel).length > 0);
+                // 页面可控 id 不能拼进 CSS 选择器（含引号会抛 Error）；统一用属性相等/分词扫描。
+                const references: string[] = [];
+                if (hasLabelFor($, id)) references.push(`label[for="${id}"]`);
+                const labelledByBroken = $('[aria-labelledby]').toArray().some((candidate) => (attr(candidate, 'aria-labelledby') ?? '').split(/\s+/).includes(id));
+                if (labelledByBroken) references.push(`[aria-labelledby~="${id}"]`);
+                const anchorBroken = $('a[href]').toArray().some((candidate) => attr(candidate, 'href') === `#${id}`);
+                if (anchorBroken) references.push(`a[href="#${id}"]`);
                 const message = reported.has(id)
                     ? `id="${id}" appears again (3rd+ occurrence)`
                     : `Duplicate id="${id}"${references.length ? ` — breaks ${references.join(', ')}` : ''}`;

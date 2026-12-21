@@ -11,13 +11,14 @@
  *   b) GET  /health                                                             -> 200
  *   c) POST /mcp    initialize                                                  -> 200 + Mcp-Session-Id
  *   d) POST /mcp    tools/list + real tools/call                               -> 200, dry-run billing telemetry incremented
- *   e) adversarial input (malformed JSON-RPC, missing Accept header, loopback and link-local URLs
- *      aimed at the container itself and at the cloud metadata address) is rejected by the SSRF guard
- *      without the server ever being contacted, and the server keeps serving
+ *   e) adversarial input (malformed JSON-RPC, malformed request-target `GET //`, missing Accept header,
+ *      loopback and link-local URLs aimed at the container itself and at the cloud metadata address) is
+ *      rejected by the SSRF guard / HTTP parser without the server ever crashing, and the server keeps serving
  * The container is removed in a `finally` block (also when an assertion fails); the exit code is 1 on the first failure.
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { connect } from 'node:net';
 
 // ── arguments ─────────────────────────────────────────────────────────────────────────────────────────────────
 const argv = process.argv.slice(2);
@@ -116,6 +117,30 @@ function post(base, body, headers = {}) {
     return fetch(`${base}${MCP_PATH}`, { ...init, headers: { 'content-type': 'application/json', accept: ACCEPT, ...headers } });
 }
 
+/** 发送原始 HTTP 请求（fetch 会规范化 `//` 等畸形 request-target，必须走 TCP 才能覆盖 B1）。 */
+function rawHttpRequest(port, raw) {
+    return new Promise((resolve, reject) => {
+        const socket = connect(port, '127.0.0.1');
+        let data = '';
+        const timer = setTimeout(() => {
+            socket.destroy();
+            resolve(data);
+        }, 5_000);
+        socket.on('data', (chunk) => {
+            data += chunk.toString('utf8');
+        });
+        socket.on('end', () => {
+            clearTimeout(timer);
+            resolve(data);
+        });
+        socket.on('error', (error) => {
+            clearTimeout(timer);
+            reject(error);
+        });
+        socket.write(raw);
+    });
+}
+
 const json = async (response) => response.json();
 
 // ── main ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -196,7 +221,7 @@ try {
         assert.equal(out.summary.rulesChecked, 15);
         assert.ok(out.summary.violations >= 5 && out.summary.critical >= 1, `violations=${out.summary.violations} critical=${out.summary.critical}`);
         assert.ok(out.violations.every((v) => v.patch.after && v.criterion));
-        assert.deepEqual(out.billing, { mode: 'dry-run', chargedUsd: 0.02, events: [{ eventName: EVENT.wcag, count: 1, chargedCount: 1, eventPriceUsd: 0.02 }] });
+        assert.deepEqual(out.billing, { mode: 'dry-run', chargedUsd: null, wouldChargeUsd: 0.02, events: [{ eventName: EVENT.wcag, count: 1, chargedCount: 1, eventPriceUsd: 0.02 }] });
         assert.match(body.result.content[0].text, /WCAG quick score: \d+\/100/);
     });
 
@@ -267,6 +292,14 @@ try {
         const response = await post(base, 'not json at all {', H);
         assert.equal(response.status, 400);
         assert.equal((await fetch(`${base}/health`)).status, 200);
+    });
+
+    await check('malformed request-target (GET //) returns 400 and the server keeps serving (B1)', async () => {
+        const malformed = await rawHttpRequest(port, 'GET // HTTP/1.1\r\nHost: smoke\r\nConnection: close\r\n\r\n');
+        assert.match(malformed, /^HTTP\/1\.1 400 /);
+        const healthAfter = await fetch(`${base}/health`);
+        assert.equal(healthAfter.status, 200);
+        assert.equal((await json(healthAfter)).health, 'ok');
     });
 
     await check('malformed JSON-RPC (unknown method, invalid request) is answered with a JSON-RPC error, not a crash', async () => {

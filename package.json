@@ -1,6 +1,6 @@
 {
   "name": "apify-llms-geo-audit-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server (Apify Standby + local stdio) that audits GEO / AI search readiness (llms.txt, robots.txt AI-crawler matrix, structured data) and runs a 15-rule WCAG 2.2 AA static HTML quick-check, then drafts an llms.txt and a B2B teaser audit card.",
   "license": "MIT",
   "type": "module",

@@ -68,11 +68,22 @@ export function createMcpServer(deps: ServerDependencies): McpServer {
         },
     );
 
-    const billingBlock = (outcomes: ChargeOutcome[]): Billing => ({
-        mode: outcomes[0]?.mode ?? 'dry-run',
-        chargedUsd: outcomes.every((o) => o.ok) ? round4(outcomes.reduce((sum, o) => sum + o.chargedCount * (o.eventPriceUsd ?? 0), 0)) : null,
-        events: outcomes.map((o) => ({ eventName: o.eventName, count: o.count, chargedCount: o.chargedCount, eventPriceUsd: o.eventPriceUsd })),
-    });
+    /**
+     * 构造工具结果里的 billing 块（2026-12 R1 S9）：
+     * chargedUsd 只表示真实扣费（apify 模式且全部成功），dry-run 恒为 null；
+     * wouldChargeUsd 才是按单价计算的名义金额，避免把「未扣费」读成「已扣 $0.02」。
+     */
+    const billingBlock = (outcomes: ChargeOutcome[]): Billing => {
+        const mode = outcomes[0]?.mode ?? 'dry-run';
+        const nominalUsd = round4(outcomes.reduce((sum, o) => sum + o.chargedCount * (o.eventPriceUsd ?? 0), 0));
+        const allOk = outcomes.every((o) => o.ok);
+        return {
+            mode,
+            chargedUsd: mode === 'apify' && allOk ? nominalUsd : null,
+            wouldChargeUsd: nominalUsd,
+            events: outcomes.map((o) => ({ eventName: o.eventName, count: o.count, chargedCount: o.chargedCount, eventPriceUsd: o.eventPriceUsd })),
+        };
+    };
 
     const billingFailure = (outcome: ChargeOutcome): CallToolResult => ({
         isError: true,
@@ -84,7 +95,8 @@ export function createMcpServer(deps: ServerDependencies): McpServer {
         ],
     });
 
-    const textSummary = (kind: string, lines: string[], billing: Billing): string => `${kind}\n${lines.join('\n')}\nBilling: ${billing.mode}${billing.chargedUsd !== null ? ` ($${billing.chargedUsd.toFixed(2)})` : ' (no charge)'}`;
+    /** 文本摘要中的计费行：dry-run 显示 no charge + would charge，不再把名义金额写成已扣费。 */
+    const textSummary = (kind: string, lines: string[], billing: Billing): string => `${kind}\n${lines.join('\n')}\nBilling: ${billing.mode}${billing.chargedUsd !== null ? ` ($${billing.chargedUsd.toFixed(2)})` : ` (no charge; would charge $${billing.wouldChargeUsd.toFixed(2)})`}`;
 
     // ── 1. audit_geo_ai_readiness ────────────────────────────────────────────────────────────────────────
     server.registerTool(
@@ -132,7 +144,7 @@ export function createMcpServer(deps: ServerDependencies): McpServer {
                     html = page.text;
                     url = page.url;
                 }
-                const result = runWcagQuickcheck(html, { url, mode, includePassed: args.includePassed ?? true });
+                const result = await runWcagQuickcheck(html, { url, mode, includePassed: args.includePassed ?? true });
                 const output: WcagQuickcheckOutput = { ...result, billing: billingBlock([charge]) };
                 return { structuredContent: output, content: [{ type: 'text', text: textSummary(`WCAG 2.2 AA quick-check (${mode})`, summarizeWcag(output), output.billing) }] };
             } catch (error) {
@@ -199,10 +211,15 @@ function toolError(error: unknown): CallToolResult {
     };
 }
 
+/** GEO 工具文本摘要：robots 非 ok 时明确标注策略未知，不输出 12/12 已允许。 */
 function summarizeGeo(output: AuditGeoOutput): string[] {
     const lines: string[] = [];
     lines.push(`GEO score: ${output.geoScore}/100 (grade ${output.grade}) — crawlers ${output.scoreBreakdown.crawlers}/30, llms.txt ${output.scoreBreakdown.llmsTxt}/25, structured data ${output.scoreBreakdown.structuredData}/30, semantic ${output.scoreBreakdown.semantic}/15.`);
-    lines.push(`robots.txt: ${output.robots.status} — ${output.crawlerSummary.allowed} of ${output.checked.crawlers} AI crawlers allowed${output.crawlerSummary.blocked ? `, blocked: ${output.crawlerSummary.blockedTokens.join(', ')}` : ''}${output.crawlerSummary.accidentalSearchBlocks ? `; ${output.crawlerSummary.accidentalSearchBlocks} accidental search-crawler block(s)` : ''}.`);
+    if (output.robots.status === 'ok') {
+        lines.push(`robots.txt: ok — ${output.crawlerSummary.allowed} of ${output.checked.crawlers} AI crawlers allowed${output.crawlerSummary.blocked ? `, blocked: ${output.crawlerSummary.blockedTokens.join(', ')}` : ''}${output.crawlerSummary.accidentalSearchBlocks ? `; ${output.crawlerSummary.accidentalSearchBlocks} accidental search-crawler block(s)` : ''}.`);
+    } else {
+        lines.push(`robots.txt: ${output.robots.status} — crawler policy unknown (${output.crawlerSummary.unknown} crawlers not evaluated).`);
+    }
     lines.push(`/llms.txt: ${output.llmsTxt.status}${output.llmsTxt.present ? ` (grade ${output.llmsTxt.grade}, compliant: ${output.llmsTxt.compliant}, ${output.llmsTxt.totalLinks} links in ${output.llmsTxt.sections.length} sections)` : ''} · /llms-full.txt: ${output.llmsFullTxt.present ? 'present' : 'absent'}.`);
     const sd = output.structuredData;
     lines.push(`Structured data: title ${sd.title ? 'yes' : 'no'}, meta description ${sd.metaDescription ? 'yes' : 'no'}, canonical ${sd.canonical ? 'yes' : 'no'}, OpenGraph ${sd.og.count}/6, JSON-LD types: ${sd.jsonLd.types.length ? sd.jsonLd.types.join(', ') : 'none'}; text/HTML ${(sd.semantic.textToHtmlRatio * 100).toFixed(1)}%, h1 count ${sd.semantic.h1Count}.`);
@@ -211,13 +228,16 @@ function summarizeGeo(output: AuditGeoOutput): string[] {
     return lines;
 }
 
+/** WCAG 文本摘要：最多列 20 条，其余给出全量总数及截断提示。 */
 function summarizeWcag(output: WcagQuickcheckOutput): string[] {
     const lines: string[] = [];
     lines.push(`WCAG quick score: ${output.wcagQuickScore}/100 — ${output.summary.critical} critical, ${output.summary.serious} serious, ${output.summary.moderate} moderate (${output.summary.violations} violations across ${output.summary.rulesTriggered} of ${output.summary.rulesChecked} rules).`);
     for (const violation of output.violations.slice(0, 20)) {
         lines.push(`- [${violation.impact.toUpperCase()} ${violation.criterion}] ${violation.message}${violation.line ? ` (line ${violation.line})` : ''} → ${violation.patch.after.replace(/\n/g, ' ⏎ ')}`);
     }
-    if (output.violations.length > 20) lines.push(`… ${output.violations.length - 20} more in structuredContent.violations`);
+    if (output.totalCount > 20) {
+        lines.push(`… ${output.totalCount - 20} more violation(s) in total${output.truncated ? ` (structuredContent keeps ${output.violations.length} of ${output.totalCount})` : ''}`);
+    }
     lines.push(output.disclaimer);
     return lines;
 }

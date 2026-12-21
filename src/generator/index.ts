@@ -7,7 +7,7 @@
 import { load } from 'cheerio';
 import { accessibleName, isExternal, resolveUrl } from '../util/html.js';
 import { collapseWhitespace, truncate } from '../util/text.js';
-import { auditGeoAiReadiness, safeHost } from '../geo/audit.js';
+import { auditGeoFromMaterial, gatherGeoMaterial, safeHost } from '../geo/audit.js';
 import { runWcagQuickcheck, WCAG_DISCLAIMER } from '../wcag/quickcheck.js';
 import { IMPACT_ORDER, WCAG_RULES } from '../wcag/rules.js';
 import { safeFetch, type SafeFetcher } from '../net/safe-fetch.js';
@@ -36,6 +36,21 @@ const CATEGORIES: LinkCategory[] = [
 
 const SKIP_EXTENSIONS = /\.(pdf|zip|gz|tar|png|jpe?g|gif|webp|svg|ico|mp4|mp3|wav|css|js|json|xml|csv|xlsx?|docx?)$/i;
 
+/** 单行化：去掉换行/控制字符并压缩空白，防止标题、描述或标签破坏 /llms.txt 的行结构。 */
+function sanitizeInline(text: string): string {
+    return collapseWhitespace(text.replace(/[\u0000-\u001f\u007f]+/g, ' '));
+}
+
+/** 链接标签消毒：剔除 Markdown 链接语法字符 `[ ] ( )`，避免锚文本逃逸成指向第三方的链接。 */
+export function sanitizeLinkLabel(label: string): string {
+    return sanitizeInline(label.replace(/[[\]()]/g, ' '));
+}
+
+/** 链接 URL 中的括号/空白做百分号编码，保证 Markdown `(url)` 语法不被截断。 */
+function sanitizeMarkdownHref(href: string): string {
+    return href.replace(/[()\s]/g, (ch) => encodeURIComponent(ch));
+}
+
 export interface ExtractedLink {
     label: string;
     href: string;
@@ -44,6 +59,7 @@ export interface ExtractedLink {
     order: number;
 }
 
+/** 抽取同源站内链接（去掉锚点/mailto/外部/静态资源），标签与 title 做 Markdown 消毒。 */
 export function extractLinks(html: string, baseUrl: string): { links: ExtractedLink[]; origin: string | null } {
     const $ = load(html);
     let origin: string | null = null;
@@ -52,6 +68,8 @@ export function extractLinks(html: string, baseUrl: string): { links: ExtractedL
     } catch {
         origin = null;
     }
+    // 没有合法 baseUrl origin 时无法做同源校验，直接不抽取链接（避免绝对 href 引入第三方链接）。
+    if (!origin) return { links: [], origin: null };
     const seen = new Set<string>();
     const links: ExtractedLink[] = [];
     let order = 0;
@@ -60,15 +78,15 @@ export function extractLinks(html: string, baseUrl: string): { links: ExtractedL
         if (!href || href.startsWith('#') || /^(mailto|tel|javascript|ftp|sms):/i.test(href) || SKIP_EXTENSIONS.test(href.split('?')[0])) return;
         const resolved = resolveUrl(href, baseUrl);
         if (!resolved) return;
-        if (origin && isExternal(resolved, baseUrl)) return;
+        if (isExternal(resolved, baseUrl)) return;
         const clean = resolved.split('#')[0];
         if (seen.has(clean)) return;
-        const label = collapseWhitespace(accessibleName($, el) ?? '');
+        const label = sanitizeLinkLabel(accessibleName($, el) ?? '');
         if (!label) return;
         seen.add(clean);
         const inNav = $(el).closest('nav, header, [role="navigation"]').length > 0;
-        const explicit = (el.attribs['title'] ?? '').trim() || null;
-        links.push({ label: truncate(label, 80), href: clean, description: explicit, priority: inNav ? 0 : 1, order: order++ });
+        const explicit = sanitizeInline(el.attribs['title'] ?? '') || null;
+        links.push({ label: truncate(label, 80), href: clean, description: explicit ? truncate(explicit, 200) : null, priority: inNav ? 0 : 1, order: order++ });
     });
     return { links, origin };
 }
@@ -133,18 +151,22 @@ export function extractTitle(html: string, host: string, brandName?: string, tag
     return { title, summary: collapseWhitespace(truncate(summary, 300)), brand };
 }
 
+/** 渲染 /llms.txt 草稿；标题、摘要、标签与描述都做单行/语法消毒，href 中的括号与空白做编码。 */
 export function renderLlmsTxt(title: string, summary: string, categories: GenerateOutput['extracted']['categories']): string {
-    const lines: string[] = [`# ${title}`, '', `> ${summary}`, ''];
+    const lines: string[] = [`# ${sanitizeInline(title)}`, '', `> ${sanitizeInline(summary)}`, ''];
     for (const category of categories) {
-        lines.push(`## ${category.name}${category.optional ? ' (optional)' : ''}`, '');
+        lines.push(`## ${sanitizeInline(category.name)}${category.optional ? ' (optional)' : ''}`, '');
         for (const link of category.links) {
-            lines.push(`- [${link.label}](${link.href}): ${link.description ?? 'Description.'}`);
+            const label = sanitizeLinkLabel(link.label) || 'Link';
+            const description = sanitizeInline(link.description ?? 'Description.') || 'Description.';
+            lines.push(`- [${truncate(label, 80)}](${sanitizeMarkdownHref(link.href)}): ${description}`);
         }
         lines.push('');
     }
     return `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
 }
 
+/** 合并 GEO findings 与 WCAG 违规并排序取 Top 3；不足 3 条时按 robots/llms.txt/WCAG 状态补确认项（严格区分未知策略）。 */
 export function collectRedFlags(geo: AuditGeoOutput, wcag: Omit<WcagQuickcheckOutput, 'billing'>): RedFlag[] {
     const weight = (priority: string): number => (priority === 'P0' || priority === 'critical' ? 3 : priority === 'P1' || priority === 'serious' ? 2 : 1);
     const candidates: Array<RedFlag & { weight: number; sourceOrder: number; order: number }> = [];
@@ -182,7 +204,23 @@ export function collectRedFlags(geo: AuditGeoOutput, wcag: Omit<WcagQuickcheckOu
     const top: RedFlag[] = candidates.slice(0, 3);
     while (top.length < 3) {
         const passes: RedFlag[] = [];
-        if (geo.crawlerSummary.accidentalSearchBlocks === 0) passes.push({ rank: 0, source: 'GEO', priority: 'none', title: `AI search crawlers are allowed (${geo.crawlerSummary.allowed}/${geo.checked.crawlers})`, evidence: 'robots.txt matrix', fix: 'Keep explicit Allow groups for OAI-SearchBot, PerplexityBot and Claude-SearchBot when robots.txt changes.' });
+        // 确认项严格按 robots.status 分支：只有 ok 才能断言已允许；missing 说明默认允许；not-provided/error 标为未知。
+        if (geo.robots.status === 'ok' && geo.crawlerSummary.accidentalSearchBlocks === 0) {
+            passes.push({
+                rank: 0,
+                source: 'GEO',
+                priority: 'none',
+                title: geo.crawlerSummary.blocked === 0 ? `AI search crawlers are allowed (${geo.crawlerSummary.allowed}/${geo.checked.crawlers})` : `No AI search crawler is blocked (${geo.crawlerSummary.allowed}/${geo.checked.crawlers} crawlers allowed)`,
+                evidence: 'robots.txt matrix',
+                fix: 'Keep explicit Allow groups for OAI-SearchBot, PerplexityBot and Claude-SearchBot when robots.txt changes.',
+            });
+        } else if (geo.robots.status === 'missing') {
+            passes.push({ rank: 0, source: 'GEO', priority: 'none', title: `No robots.txt — AI crawlers are allowed by default (${geo.checked.crawlers}/${geo.checked.crawlers})`, evidence: geo.robots.url ?? '/robots.txt', fix: 'Publish a robots.txt with explicit Allow groups so the crawler policy is reviewable.' });
+        } else if (geo.robots.status === 'not-provided') {
+            passes.push({ rank: 0, source: 'GEO', priority: 'none', title: 'robots.txt was not supplied — AI crawler policy is unknown', evidence: 'robots.txt not provided', fix: 'Pass robotsTxt (offline) or use url (live) to evaluate the AI crawler matrix.' });
+        } else if (geo.robots.status === 'error') {
+            passes.push({ rank: 0, source: 'GEO', priority: 'none', title: `robots.txt could not be read — AI crawler policy is unknown (HTTP ${geo.robots.httpStatus ?? 'n/a'})`, evidence: geo.robots.url ?? '/robots.txt', fix: 'Serve robots.txt as text/plain with HTTP 200 at the site root.' });
+        }
         if (geo.llmsTxt.compliant) passes.push({ rank: 0, source: 'GEO', priority: 'none', title: `/llms.txt is spec-compliant (grade ${geo.llmsTxt.grade})`, evidence: geo.llmsTxt.url ?? '', fix: 'Refresh it when navigation changes.' });
         if (wcag.summary.critical === 0) passes.push({ rank: 0, source: 'WCAG', priority: 'none', title: 'No critical static accessibility violations', evidence: `${wcag.summary.rulesChecked - wcag.summary.rulesTriggered} of ${wcag.summary.rulesChecked} rules passed`, fix: WCAG_DISCLAIMER });
         const fill = passes.find((p) => !top.some((t) => t.title === p.title));
@@ -192,6 +230,7 @@ export function collectRedFlags(geo: AuditGeoOutput, wcag: Omit<WcagQuickcheckOu
     return top.map((flag, index) => ({ ...flag, rank: index + 1 }));
 }
 
+/** 渲染一页 B2B Teaser 卡片：表格与正文按 robots/llms.txt 真实状态分支，未知策略不写肯定断言。 */
 export function renderTeaser(args: { url: string; host: string; geo: AuditGeoOutput; wcag: Omit<WcagQuickcheckOutput, 'billing'>; redFlags: RedFlag[]; llmsTxt: string }): string {
     const { geo, wcag, redFlags, host, url, llmsTxt } = args;
     const lines: string[] = [];
@@ -199,7 +238,8 @@ export function renderTeaser(args: { url: string; host: string; geo: AuditGeoOut
     lines.push(`**Site:** ${host} · **URL:** ${url} · **Method:** static HTML analysis (no JavaScript rendering) · **Checked:** ${geo.checked.crawlers} AI crawlers, llms.txt spec, structured data, ${wcag.summary.rulesChecked} WCAG 2.2 AA rules`, '');
     lines.push('| GEO / AI-citation readiness | WCAG 2.2 AA quick-check | AI crawlers allowed | Accessibility red flags |');
     lines.push('|---|---|---|---|');
-    lines.push(`| **${geo.geoScore}/100** (grade ${geo.grade}) | **${wcag.wcagQuickScore}/100** | ${geo.crawlerSummary.allowed}/${geo.checked.crawlers} | ${wcag.summary.critical} critical · ${wcag.summary.serious} serious · ${wcag.summary.moderate} moderate |`, '');
+    const crawlerCell = geo.robots.status === 'ok' ? `${geo.crawlerSummary.allowed}/${geo.checked.crawlers}` : geo.robots.status === 'missing' ? 'not set' : 'unknown';
+    lines.push(`| **${geo.geoScore}/100** (grade ${geo.grade}) | **${wcag.wcagQuickScore}/100** | ${crawlerCell} | ${wcag.summary.critical} critical · ${wcag.summary.serious} serious · ${wcag.summary.moderate} moderate |`, '');
     lines.push('## Top 3 red flags', '');
     redFlags.forEach((flag) => {
         lines.push(`### ${flag.rank}. ${flag.title}`);
@@ -208,14 +248,26 @@ export function renderTeaser(args: { url: string; host: string; geo: AuditGeoOut
         lines.push('- **Fix:**', '```', flag.fix, '```', '');
     });
     lines.push('## What this means for AI visibility (GEO)', '');
-    if (geo.crawlerSummary.accidentalSearchBlocks > 0) {
-        const tokens = geo.crawlerMatrix.filter((v) => v.accidentalSearchBlock).map((v) => v.crawler);
-        lines.push(`- ${tokens.length} AI search crawler${tokens.length > 1 ? 's are' : ' is'} blocked by robots.txt (${tokens.join(', ')}): the site cannot be cited by ChatGPT search, Perplexity or Claude answers until an explicit \`Allow\` group is added.`);
+    if (geo.robots.status === 'ok') {
+        if (geo.crawlerSummary.accidentalSearchBlocks > 0) {
+            const tokens = geo.crawlerMatrix.filter((v) => v.accidentalSearchBlock).map((v) => v.crawler);
+            lines.push(`- ${tokens.length} AI search crawler${tokens.length > 1 ? 's are' : ' is'} blocked by robots.txt (${tokens.join(', ')}): the site cannot be cited by ChatGPT search, Perplexity or Claude answers until an explicit \`Allow\` group is added.`);
+        } else {
+            lines.push(`- All tracked AI search crawlers are allowed by robots.txt (${geo.crawlerSummary.allowed}/${geo.checked.crawlers} overall allowed${geo.crawlerSummary.blocked ? `; ${geo.crawlerSummary.blockedTokens.join(', ')} blocked` : ''}).`);
+        }
+    } else if (geo.robots.status === 'missing') {
+        lines.push(`- No robots.txt was found (HTTP 404): AI crawlers are allowed by default (${geo.checked.crawlers}/${geo.checked.crawlers} not restricted).`);
+    } else if (geo.robots.status === 'not-provided') {
+        lines.push('- robots.txt was not supplied for this offline audit — AI-crawler policy is unknown and was not scored.');
     } else {
-        lines.push(`- All tracked AI search crawlers are allowed by robots.txt (${geo.crawlerSummary.allowed}/${geo.checked.crawlers} overall allowed${geo.crawlerSummary.blocked ? `; ${geo.crawlerSummary.blockedTokens.join(', ')} blocked` : ''}).`);
+        lines.push(`- robots.txt could not be read (HTTP ${geo.robots.httpStatus ?? 'n/a'}) — AI-crawler policy is unknown.`);
     }
     if (geo.llmsTxt.present) {
         lines.push(`- \`/llms.txt\` is published (grade ${geo.llmsTxt.grade}, spec-compliant: ${geo.llmsTxt.compliant ? 'yes' : 'no'}${geo.llmsTxt.specIssues.length ? `; ${geo.llmsTxt.specIssues.slice(0, 2).join('; ')}` : ''}).`);
+    } else if (geo.llmsTxt.status === 'error') {
+        lines.push(`- \`/llms.txt\` could not be read (HTTP ${geo.llmsTxt.httpStatus ?? 'n/a'}) — presence is unknown. A spec-compliant draft is included below.`);
+    } else if (geo.llmsTxt.status === 'not-provided') {
+        lines.push('- `/llms.txt` was not supplied for this offline audit — presence is unknown. A spec-compliant draft is included below.');
     } else {
         lines.push('- `/llms.txt` is not published — AI assistants have no curated entry point for the product. A spec-compliant draft is included below.');
     }
@@ -233,35 +285,18 @@ export function renderTeaser(args: { url: string; host: string; geo: AuditGeoOut
     return `${lines.join('\n')}\n`;
 }
 
+/** 生成 /llms.txt 草稿与 Teaser 卡片：与 audit 共用同一份抓取素材，live 失败保留真实 finding 与 HTTP 状态。 */
 export async function generateLlmsTxtAndTeaser(input: GenerateInput, deps: GeneratorDeps = {}): Promise<Omit<GenerateOutput, 'billing'>> {
     const fetcher = deps.fetcher ?? safeFetch;
     const maxPerCategory = deps.maxLinksPerCategory ?? 8;
-    let url = (input.baseUrl ?? '').trim();
-    let html = input.html ?? '';
-    let robotsTxt = typeof input.robotsTxt === 'string' ? input.robotsTxt : null;
-    let llmsTxt = typeof input.llmsTxt === 'string' ? input.llmsTxt : null;
-    let mode: 'live' | 'offline' = 'offline';
-
-    if (typeof input.url === 'string' && input.url.trim()) {
-        mode = 'live';
-        const page = await fetcher(input.url.trim(), { accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5', timeoutMs: input.timeoutMs, maxBytes: input.maxBytes });
-        url = page.url || input.url.trim();
-        html = page.ok ? page.text : '';
-        const site = (path: string) => {
-            try {
-                return new URL(path, url).href;
-            } catch {
-                return url;
-            }
-        };
-        const [robots, llms] = await Promise.all([fetcher(site('/robots.txt'), { accept: 'text/plain', timeoutMs: input.timeoutMs, maxBytes: input.maxBytes }), fetcher(site('/llms.txt'), { accept: 'text/plain', timeoutMs: input.timeoutMs, maxBytes: input.maxBytes })]);
-        robotsTxt = robots.ok ? robots.text : null;
-        llmsTxt = llms.ok ? llms.text : null;
-    }
-
+    // live 模式复用 audit 的抓取素材（页面/robots/llms/llms-full 与 HTTP 状态），不再把失败压成 null 走 offline 语义。
+    const material = await gatherGeoMaterial(input, fetcher);
+    const url = material.url;
+    const html = material.html ?? '';
+    const mode: 'live' | 'offline' = material.mode;
     const host = safeHost(url);
-    const geo = await auditGeoAiReadiness({ baseUrl: url, html, robotsTxt, llmsTxt, llmsFullTxt: null });
-    const wcag = runWcagQuickcheck(html, { url, mode: mode === 'live' ? 'live' : 'html', includePassed: false });
+    const geo = auditGeoFromMaterial(material);
+    const wcag = await runWcagQuickcheck(html, { url, mode: mode === 'live' ? 'live' : 'html', includePassed: false });
 
     const { title, summary, brand } = extractTitle(html, host, input.brandName, input.tagline);
     const { links } = extractLinks(html, url || `https://${host}/`);
