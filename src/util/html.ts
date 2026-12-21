@@ -40,6 +40,75 @@ function findTagEnd(html: string, from: number): number {
     return -1;
 }
 
+/** 解码源码属性里常见的 HTML 实体，便于与 parse5 解析后的 DOM attribs 对齐比较。 */
+function decodeSourceAttributeValue(value: string): string {
+    return value.replace(/&(?:#x([0-9a-f]+)|#(\d+)|(amp|quot|apos|lt|gt));/gi, (match, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+        if (hex) return String.fromCodePoint(Number.parseInt(hex, 16));
+        if (dec) return String.fromCodePoint(Number.parseInt(dec, 10));
+        switch ((named ?? '').toLowerCase()) {
+            case 'amp':
+                return '&';
+            case 'quot':
+                return '"';
+            case 'apos':
+                return "'";
+            case 'lt':
+                return '<';
+            case 'gt':
+                return '>';
+            default:
+                return match;
+        }
+    });
+}
+
+/**
+ * 从源码开标签片段中解析属性名 → 值（小写属性名、去引号、解码常见实体）。
+ * 仅用于 describeViolation 的源码/DOM 一致性校验，不追求完整 HTML 词法；解析失败返回 null。
+ */
+export function sourceOpenTagAttributes(tag: string): Record<string, string> | null {
+    const open = /^<([A-Za-z][A-Za-z0-9:-]*)([\s\S]*)>$/.exec(tag);
+    if (!open) return null;
+    const body = open[2];
+    const attrs: Record<string, string> = {};
+    let i = 0;
+    while (i < body.length) {
+        while (i < body.length && /\s/.test(body[i])) i += 1;
+        if (i >= body.length) break;
+        if (body[i] === '/') {
+            i += 1;
+            continue;
+        }
+        const nameStart = i;
+        while (i < body.length && !/[\s=/>]/.test(body[i])) i += 1;
+        if (i === nameStart) {
+            i += 1;
+            continue;
+        }
+        const name = body.slice(nameStart, i).toLowerCase();
+        while (i < body.length && /\s/.test(body[i])) i += 1;
+        let value = '';
+        if (body[i] === '=') {
+            i += 1;
+            while (i < body.length && /\s/.test(body[i])) i += 1;
+            const quote = body[i];
+            if (quote === '"' || quote === "'") {
+                i += 1;
+                const start = i;
+                while (i < body.length && body[i] !== quote) i += 1;
+                value = body.slice(start, i);
+                if (i < body.length) i += 1;
+            } else {
+                const start = i;
+                while (i < body.length && !/[\s>]/.test(body[i])) i += 1;
+                value = body.slice(start, i);
+            }
+        }
+        if (!(name in attrs)) attrs[name] = decodeSourceAttributeValue(value);
+    }
+    return attrs;
+}
+
 /**
  * HTML 源码开标签单遍索引。
  *
@@ -61,6 +130,8 @@ export class HtmlSourceIndex {
         let i = 0;
         let line = 1;
         let countedUpTo = 0;
+        // 进入 <svg>/<math> 外来内容后，同名的 <title> 等按普通标记解析，不能按 HTML raw-text 跳过。
+        let foreignDepth = 0;
         const advanceLineTo = (position: number): void => {
             for (let k = countedUpTo; k < position; k += 1) {
                 if (html.charCodeAt(k) === 10) line += 1;
@@ -82,6 +153,10 @@ export class HtmlSourceIndex {
             }
             const next = html[lt + 1];
             if (next === '/') {
+                let closeEnd = lt + 2;
+                while (closeEnd < length && /[A-Za-z0-9:-]/.test(html[closeEnd])) closeEnd += 1;
+                const closeName = html.slice(lt + 2, closeEnd).toLowerCase();
+                if (closeName === 'svg' || closeName === 'math') foreignDepth = Math.max(0, foreignDepth - 1);
                 const end = findTagEnd(html, lt + 2);
                 i = end < 0 ? length : end + 1;
                 continue;
@@ -111,7 +186,11 @@ export class HtmlSourceIndex {
                 continue;
             }
             const openEnd = end + 1;
-            if (RAWTEXT_TAGS.has(tagName)) {
+            const selfClosing = html[end - 1] === '/';
+            if ((tagName === 'svg' || tagName === 'math') && !selfClosing) {
+                foreignDepth += 1;
+            }
+            if (foreignDepth === 0 && RAWTEXT_TAGS.has(tagName)) {
                 const closeRe = new RegExp(`</${tagName}(?=[\\s/>])`, 'ig');
                 closeRe.lastIndex = openEnd;
                 const closing = closeRe.exec(html);

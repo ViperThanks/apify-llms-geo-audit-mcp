@@ -293,3 +293,60 @@ test('large input: violations are capped per rule and overall, while summary and
     assert.equal(small.truncated, false);
     assert.equal(small.totalCount, 0);
 });
+
+
+test('S6 residual N1: a tag discarded by parse5 inside <select> must not shift the real image line/patch.before', async () => {
+    const html = [
+        '<!doctype html>',
+        '<html lang="en">',
+        '<head><title>Select test</title><meta name="viewport" content="width=device-width, initial-scale=1"></head>',
+        '<body>',
+        '<main id="main"><h1>Heading</h1>',
+        '<select name="pick">',
+        '  <option>One</option>',
+        '  <img src="/sel.png">',
+        '</select>',
+        '<img src="/real7.png">',
+        '</main>',
+        '</body>',
+        '</html>',
+    ].join('\n');
+    const { violations } = await runWcagRules(html);
+    const imgs = violations.filter((v) => v.ruleId === 'img-alt');
+    assert.equal(imgs.length, 1, 'parse5 drops the img inside <select>; only the real image remains in the DOM');
+    assert.equal(imgs[0].patch.before, '<img src="/real7.png">', 'patch.before comes from the DOM element, never the discarded tag');
+    assert.ok(!imgs[0].patch.before.includes('/sel.png'));
+    assert.notEqual(imgs[0].line, 8, 'must not report the discarded img line');
+    assert.ok(imgs[0].line === null || (html.split('\n')[imgs[0].line - 1] ?? '').includes('src="/real7.png"'), 'when a line is reported it must point at the real image');
+});
+
+test('S6 residual N1: svg > title parses child markup as elements, keeping both img line numbers and patch.before aligned', async () => {
+    const html = [
+        '<!doctype html>',
+        '<html lang="en">',
+        '<head><title>SVG title test</title><meta name="viewport" content="width=device-width, initial-scale=1"></head>',
+        '<body>',
+        '<main id="main"><h1>Heading</h1>',
+        '<svg>',
+        '  <title>',
+        '    <img src="/svt.png">',
+        '  </title>',
+        '</svg>',
+        '<img src="/real8.png">',
+        '</main>',
+        '</body>',
+        '</html>',
+    ].join('\n');
+    const { violations } = await runWcagRules(html);
+    const imgs = violations.filter((v) => v.ruleId === 'img-alt');
+    assert.equal(imgs.length, 2);
+    const lines = html.split('\n');
+    for (const violation of imgs) {
+        const src = /src="([^"]+)"/.exec(violation.message)?.[1];
+        assert.ok(src, `message should carry the img src: ${violation.message}`);
+        assert.equal(violation.patch.before, `<img src="${src}">`, 'patch.before must match the element in the message');
+        assert.ok(violation.line !== null, 'svg > title elements must still be locatable');
+        assert.ok((lines[violation.line - 1] ?? '').includes(`src="${src}"`), `line ${violation.line} should point at ${src}`);
+    }
+    assert.deepEqual(imgs.map((v) => v.line), [8, 11]);
+});

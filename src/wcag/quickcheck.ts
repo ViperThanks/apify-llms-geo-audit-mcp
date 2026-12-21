@@ -9,11 +9,12 @@
  */
 
 import { load } from 'cheerio';
-import { buildOpenTag, cssSelector, HtmlSourceIndex, isElement, outerSnippet } from '../util/html.js';
+import { buildOpenTag, cssSelector, HtmlSourceIndex, isElement, outerSnippet, sourceOpenTagAttributes } from '../util/html.js';
 import { roundTo } from '../util/text.js';
 import { IMPACT_ORDER, IMPACT_WEIGHT, RULE_COUNT, WCAG_RULES, type RawViolation, type WcagRule } from './rules.js';
 import type { WcagQuickcheckOutput, WcagViolationDto } from '../schemas.js';
 import type { Element } from 'domhandler';
+import { logger } from '../log.js';
 
 export const WCAG_DISCLAIMER =
     'Static HTML quick-check only: it complements — does not replace — manual keyboard navigation (Tab / Enter / Escape), screen-reader testing (VoiceOver, NVDA), contrast measurement, focus visibility and user testing required for a full WCAG 2.2 AA / EN 301 549 conformance assessment. Not legal advice.';
@@ -29,6 +30,7 @@ export interface QuickcheckOptions {
     includePassed?: boolean;
 }
 
+/** 规则执行结果：violations 明细可能被截断，perRule/totalCount 为全量计数。 */
 export interface WcagRuleRunResult {
     violations: WcagViolationDto[];
     perRule: Array<{ rule: WcagRule; count: number }>;
@@ -57,7 +59,32 @@ function indexDocumentElements($: ReturnType<typeof load>): WeakMap<Element, num
     return nthByElement;
 }
 
-/** 把单条原始违规描述为 DTO：selector/行号/片段/patch 一次算好，行号来自单遍源码索引。 */
+/** 一致性校验比对的关键属性：源码开标签与 parse5 DOM 元素在这些属性上必须一致，否则视为错位。 */
+const SOURCE_MATCH_ATTRS = ['id', 'src', 'href', 'name', 'alt', 'title'] as const;
+
+/**
+ * N1：源码索引按「标签名 + 序数」定位，但 parse5 可能丢弃 select 内标签、或在 svg/math 外来内容中
+ * 改变解析规则，导致源码第 n 个同名标签与 DOM 第 n 个元素不是同一个。这里解析源码开标签属性并与
+ * DOM attribs 比对（双方都检查上述关键属性），不一致即判定无法可靠定位。
+ */
+export function sourceTagMatchesElement(tag: string, el: Element): boolean {
+    const sourceAttrs = sourceOpenTagAttributes(tag);
+    if (!sourceAttrs) return false;
+    for (const key of SOURCE_MATCH_ATTRS) {
+        const fromSource = sourceAttrs[key];
+        const fromDom = el.attribs[key];
+        if (fromSource === undefined && fromDom === undefined) continue;
+        if (fromSource === undefined || fromDom === undefined) return false;
+        if (fromSource !== fromDom) return false;
+    }
+    return true;
+}
+
+/**
+ * 把单条原始违规描述为 DTO：selector/行号/片段/patch 一次算好，行号来自单遍源码索引。
+ * 若源码定位结果与 DOM 属性不一致（N1 残留错位，如 select 丢弃标签 / svg>title 同名元素），
+ * 记录告警并降级为未定位描述（line=null，patch.before 用 DOM 重建），绝不输出错位的行号/源码片段。
+ */
 export function describeViolation(
     $: ReturnType<typeof load>,
     rule: WcagRule,
@@ -66,7 +93,18 @@ export function describeViolation(
     nthByElement: WeakMap<Element, number>,
 ): WcagViolationDto {
     const nth = nthByElement.get(raw.element) ?? -1;
-    const located = sourceIndex.locate(raw.element.tagName, nth);
+    let located = nth >= 0 ? sourceIndex.locate(raw.element.tagName, nth) : null;
+    if (located && !sourceTagMatchesElement(located.tag, raw.element)) {
+        logger.warn('source tag does not match DOM element; downgrading line and patch.before', {
+            ruleId: rule.id,
+            tag: raw.element.tagName,
+            candidateLine: located.line,
+            candidateTag: located.tag.slice(0, 120),
+            domId: raw.element.attribs['id'] ?? null,
+            domSrc: raw.element.attribs['src'] ?? null,
+        });
+        located = null;
+    }
     const before = located?.tag ?? buildOpenTag(raw.element);
     return {
         ruleId: rule.id,
